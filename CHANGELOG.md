@@ -5,6 +5,8 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-12
+
 ### Fixed
 
 - Precise motion could stop at its first pair with a validation error (one buffer bound for reading and for writing
