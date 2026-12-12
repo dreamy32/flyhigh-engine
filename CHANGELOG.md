@@ -5,6 +5,8 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-13
+
 ### Changed
 
 - The fast path downscales the source frames straight to the quarter size the network's encoder starts from, instead
