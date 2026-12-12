@@ -11,7 +11,7 @@ struct Par { w: u32, h: u32, wp: u32, hp: u32, hq: u32, wq: u32, f0: u32, v0: u3
 @group(0) @binding(7) var dst: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(8) var<uniform> pp: Par;
 @group(0) @binding(9) var<storage, read> tiles: array<f16>;   // age_tiles.wgsl
-@group(0) @binding(10) var<storage, read> smask: array<u32>;   // static_mask.wgsl
+@group(0) @binding(10) var<storage, read> smask: array<u32>;   // static_mask_bits.wgsl
 
 // motion and visibility are read this many quarter cells in from the border, where the network's own are unreliable
 const EDGE_Q: f32 = 4.0;

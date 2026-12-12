@@ -5,6 +5,21 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+### Changed
+
+- The fast path downscales the source frames straight to the quarter size the network's encoder starts from, instead
+  of to the network's size and then again to its quarter: the two antialiased downscales composed into one filter
+  (weights made once on the CPU), run as a vertical pass from the frame and a horizontal one (`tex_down_v`,
+  `tex_down_h`). The encoder sees the same input up to the f16 rounding of the network-size image this path no longer
+  makes, so frames are not bit-identical to 0.20. With repair off (the default); `FH_TEX_DOWN_TWO=1` keeps the two
+  downscales. Downscales past about 4.5x to the network's size take the same two passes instead of the 2D window.
+- Static protection on the fast path: the age pass handles four 8 x 8 tiles a workgroup, so a row of it reads whole
+  memory segments, and writes a bit per position of whether its age reaches the protecting age; the mask the fast
+  render reads (`static_mask_bits`, which replaces `static_mask`) is made from those bits, three words a word instead
+  of three ages a pixel. Frames unchanged.
+- The kernel names `kernel_wgsl` and `precompile` know gain `tex_down_v`, `tex_down_h` and `static_mask_bits` and lose
+  `static_mask`; a host's recorded list with the old name skips it, as with any name that is not a kernel.
+
 ## [0.20.1] - 2026-12-12
 
 ### Fixed

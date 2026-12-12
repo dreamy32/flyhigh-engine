@@ -185,6 +185,47 @@ fn convex_key(h: &str) -> String {
     format!("convex:w:{h}")
 }
 
+// The ops with the quarter downscale of each source (`interpolate` A or B by 0.25, antialiased) turned into copies,
+// when that is the only op reading the source besides render_pix: the session then fills A and B at the quarter
+// size. A copy keeps the twin structure the frame carry looks for. None when the graph reads the sources otherwise.
+fn quarter_inputs(ops: &[Value]) -> Option<Vec<Value>> {
+    fn readers<'a>(ops: &'a [Value], src: &str, out: &mut Vec<&'a Value>) {
+        for o in ops {
+            if o["op"] != "render_pix" && names(o, "in").iter().any(|n| n == src) {
+                out.push(o);
+            }
+            if let Some(b) = o["body"].as_array() {
+                readers(b, src, out);
+            }
+        }
+    }
+    let quarter = |o: &Value| {
+        o["op"] == "interpolate"
+            && o["scale"].as_f64() == Some(0.25)
+            && o["antialias"].as_bool() == Some(true)
+            && o["mode"].as_str() == Some("bilinear")
+            && names(o, "in").len() == 1
+    };
+    for src in ["A", "B"] {
+        let mut r = Vec::new();
+        readers(ops, src, &mut r);
+        if r.len() != 1 || !quarter(r[0]) {
+            return None;
+        }
+    }
+    Some(
+        ops.iter()
+            .map(|o| {
+                if quarter(o) && names(o, "in").iter().all(|n| n == "A" || n == "B") {
+                    serde_json::json!({"op": "copy", "in": o["in"].clone(), "out": o["out"].clone()})
+                } else {
+                    o.clone()
+                }
+            })
+            .collect(),
+    )
+}
+
 /// Convex upsampling's per-cell weights: a 3x3 conv of the hidden state to 36 channels (9 neighbours x 4 sub-cells).
 fn convex_weights(cx: &mut BuildCtx, h: &Tensor) -> OpOutput {
     let g = cx.gpu;
@@ -666,6 +707,13 @@ pub(crate) fn build_network_with(
     }
     let cascaded = (levels > 1).then(|| crate::model::graph::cascade(ops, levels, &net.cascade_iters)).flatten();
     let ops: &[Value] = cascaded.as_deref().unwrap_or(ops);
+    // fast render: the session downscales the sources itself, straight to the encoder's quarter when nothing else
+    // reads the network-size image (the two antialiased downscales as one filter; FH_TEX_DOWN_TWO=1 keeps the two).
+    // Repair (GMHS) reads that image.
+    let quarter = (net.fast_render && internal && net.repair == 0 && std::env::var_os("FH_TEX_DOWN_TWO").is_none())
+        .then(|| quarter_inputs(ops))
+        .flatten();
+    let ops: &[Value] = quarter.as_deref().unwrap_or(ops);
     let arena_was = if std::env::var_os("FH_NO_ARENA").is_some() {
         gpu.arena.borrow_mut().take()
     } else {
@@ -746,7 +794,8 @@ pub(crate) fn build_network_with(
             &[state],
             bytemuck::bytes_of(&lock_p),
             age,
-            &[&own],
+            // the bits of the fast path's mask: none here
+            &[&own, &gpu.frame_state(1)],
             // four 8 x 8 tiles a workgroup (keep_static_lock.wgsl)
             (wp.div_ceil(32), hp.div_ceil(8), 1),
         ));
@@ -758,8 +807,9 @@ pub(crate) fn build_network_with(
     }
     // fast render: tex_down fills the inputs from the source textures, so a / b are never used
     if fast {
-        let ai = Tensor { buf: gpu.alloc((3 * ihp * iwp) as usize), c: 3, h: ihp, w: iwp, c0: 0, scale: 1.0 };
-        let bi = Tensor { buf: gpu.alloc((3 * ihp * iwp) as usize), c: 3, h: ihp, w: iwp, c0: 0, scale: 1.0 };
+        let (dh, dw) = if quarter.is_some() { (ihp / 4, iwp / 4) } else { (ihp, iwp) };
+        let ai = Tensor { buf: gpu.alloc((3 * dh * dw) as usize), c: 3, h: dh, w: dw, c0: 0, scale: 1.0 };
+        let bi = Tensor { buf: gpu.alloc((3 * dh * dw) as usize), c: 3, h: dh, w: dw, c0: 0, scale: 1.0 };
         cx.pin(&ai);
         cx.pin(&bi);
         env.insert("fast:ai".into(), ai.clone());
@@ -966,11 +1016,13 @@ pub(crate) fn build_network_with(
             let (th, tw) = (shp / 8, swp / 8);
             let tiles = Tensor { buf: gpu.frame_state((th * tw) as usize), c: 1, h: th, w: tw, c0: 0, scale: 1.0 };
             env.insert("fast:tiles".into(), tiles);
-            // static_mask.wgsl: a u32 per 32 pixels of a row (rows of the padded frame; the kernels use the frame's)
+            // static_mask_bits.wgsl: a u32 per 32 pixels of a row (rows of the padded frame; the kernels use the
+            // frame's), the mask and the age pass's bits it is made from
             let mw = swp.div_ceil(32);
-            debug_assert!(mw <= 256, "static_mask.wgsl holds rows up to 8192 pixels (the texture limit)");
-            let smask = gpu.frame_state((mw * shp) as usize * 4 / gpu.esize());
-            env.insert("fast:smask".into(), Tensor { buf: smask, c: 1, h: shp, w: mw, c0: 0, scale: 1.0 });
+            for name in ["fast:smask", "fast:old"] {
+                let buf = gpu.frame_state((mw * shp) as usize * 4 / gpu.esize());
+                env.insert(name.into(), Tensor { buf, c: 1, h: shp, w: mw, c0: 0, scale: 1.0 });
+            }
         }
         env.insert("render".into(), a.clone()); // no full-resolution render tensor on this path
         gpu.remember_tune(&cx.tune);

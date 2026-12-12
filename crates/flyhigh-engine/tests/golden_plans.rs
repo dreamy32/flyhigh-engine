@@ -29,7 +29,7 @@ const RT: Cfg = Cfg {
     linear: false,
     cell2: false,
 };
-const CONFIGS: [Cfg; 9] = [
+const CONFIGS: [Cfg; 10] = [
     Cfg { name: "rt-720p-default", ..RT },
     Cfg { name: "rt-720p-repair0", repair: 0, ..RT },
     Cfg { name: "rt-720p-repair2", repair: 2, ..RT },
@@ -46,6 +46,17 @@ const CONFIGS: [Cfg; 9] = [
         fast: true,
         linear: true,
         cell2: true,
+        ..RT
+    },
+    // repair off (the default): the fast path downscales the sources straight to the encoder's quarter
+    Cfg {
+        name: "rt-1080p-fast-linear-static-repair0",
+        w: 1920,
+        h: 1080,
+        repair: 0,
+        keep_static: true,
+        fast: true,
+        linear: true,
         ..RT
     },
 ];

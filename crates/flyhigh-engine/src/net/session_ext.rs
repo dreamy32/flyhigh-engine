@@ -31,6 +31,9 @@ pub struct SessionExt {
     pub env: HashMap<String, Tensor>,
     pub net: NetOpts,
     in_steps: std::cell::RefCell<HashMap<(usize, bool), Step>>, // (slot, is B) -> tex_in step
+    down_steps: std::cell::RefCell<HashMap<(usize, bool), Vec<Step>>>, // the same -> fast-path downscale
+    down_cols: std::cell::OnceCell<Rc<Buffer>>, // between the passes of a large-ratio downscale, A's and B's
+    down_mid: (u32, u32), // the network size (h, w): fast:ai / fast:bi of another size are its quarter
     out_steps: std::cell::RefCell<HashMap<usize, Step>>,
     fast: Option<(wgpu::Sampler, f32, f32)>, // fast render: sampler, flow scale x / y
     fast_steps: std::cell::RefCell<FastRenderCache>, // (slot A, slot B, out) -> render_tex
@@ -165,6 +168,9 @@ impl SessionExt {
             env,
             net: *net,
             in_steps: Default::default(),
+            down_steps: Default::default(),
+            down_cols: Default::default(),
+            down_mid: (ih.div_ceil(32) * 32, iw.div_ceil(32) * 32),
             out_steps: Default::default(),
             fast,
             fast_steps: Default::default(),
@@ -343,6 +349,7 @@ impl SessionExt {
     /// A slot went away and its index may come back with another texture: the steps cached by slot are rebuilt.
     pub fn forget_slots(&self) {
         self.in_steps.borrow_mut().clear();
+        self.down_steps.borrow_mut().clear();
         self.out_steps.borrow_mut().clear();
         self.fast_steps.borrow_mut().clear();
         self.age_steps.borrow_mut().clear();
@@ -355,9 +362,9 @@ impl SessionExt {
                 .or_insert_with(|| gpu.tex_in_step(view, if is_b { &self.b } else { &self.a }, self.w, self.h)),
         )
     }
-    fn tex_down_cached(&self, gpu: &Gpu, slot: usize, view: &wgpu::TextureView, is_b: bool) -> Step {
-        let mut c = self.in_steps.borrow_mut();
-        clone_step(c.entry((slot, is_b)).or_insert_with(|| {
+    fn tex_down_cached(&self, gpu: &Gpu, slot: usize, view: &wgpu::TextureView, is_b: bool) -> Vec<Step> {
+        let mut c = self.down_steps.borrow_mut();
+        let steps = c.entry((slot, is_b)).or_insert_with(|| {
             let dst = &self.env[if is_b { "fast:bi" } else { "fast:ai" }];
             #[repr(C)]
             #[derive(Clone, Copy, Pod, Zeroable)]
@@ -373,42 +380,71 @@ impl SessionExt {
             }
             let p =
                 DownsampleParams { w: self.w, h: self.h, iw: self.wp, ih: self.hp, ow: dst.w, oh: dst.h, _a: 0, _b: 0 };
-            // tex_down_sep.wgsl holds 48 input rows a tile of 8 output rows: up to about a 4.5x downscale
-            let sh = self.hp as f64 / dst.h as f64;
-            let rows = (8.0 * sh + 2.0 * sh.max(1.0)).ceil() + 2.0;
-            let pipe =
-                if rows <= 48.0 && std::env::var_os("FH_TEX_DOWN_2D").is_none() { "tex_down_sep" } else { "tex_down" };
-            let groups = if pipe == "tex_down_sep" {
-                (dst.w.div_ceil(16), dst.h.div_ceil(8), 1)
-            } else {
-                workgroups_2d(dst.w, dst.h, 1)
-            };
             let pb = gpu.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("fh_tex_down_params"),
                 contents: bytemuck::bytes_of(&p),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
-            let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &gpu.pipeline(pipe).get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: dst.buf.binding() },
+            let step = |pipe: &'static str,
+                        src: wgpu::BindingResource,
+                        src_b: Binding,
+                        out: &Buffer,
+                        tab: Option<&Buffer>,
+                        groups| {
+                let mut entries = vec![
+                    wgpu::BindGroupEntry { binding: 0, resource: src },
+                    wgpu::BindGroupEntry { binding: 1, resource: out.binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: pb.binding() },
-                ],
-            });
-            Step::Compute {
-                pipe,
-                bg,
-                groups,
-                meta: meta(
-                    vec![Binding::Texture(self.w, self.h), Binding::Buffer(dst.buf.size()), Binding::Params],
-                    bytemuck::bytes_of(&p),
-                    [&*dst.buf, &pb],
-                    None,
-                ),
+                ];
+                let mut bindings = vec![src_b, Binding::Buffer(out.size()), Binding::Params];
+                let mut bufs = vec![out, &pb];
+                if let Some(t) = tab {
+                    entries.push(wgpu::BindGroupEntry { binding: 3, resource: t.binding() });
+                    bindings.push(Binding::Buffer(t.size()));
+                    bufs.push(t);
+                }
+                let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &gpu.pipeline(pipe).get_bind_group_layout(0),
+                    entries: &entries,
+                });
+                Step::Compute { pipe, bg, groups, meta: meta(bindings, bytemuck::bytes_of(&p), bufs, None) }
+            };
+            let tex = || wgpu::BindingResource::TextureView(view);
+            let texb = Binding::Texture(self.w, self.h);
+            let quarter = (dst.h, dst.w) != self.down_mid;
+            // tex_down_sep.wgsl holds 48 input rows a tile of 8 output rows: up to about a 4.5x downscale
+            let sh = self.hp as f64 / dst.h as f64;
+            let rows = (8.0 * sh + 2.0 * sh.max(1.0)).ceil() + 2.0;
+            if !quarter && std::env::var_os("FH_TEX_DOWN_2D").is_some() {
+                vec![step("tex_down", tex(), texb, &dst.buf, None, workgroups_2d(dst.w, dst.h, 1))]
+            } else if !quarter && rows <= 48.0 {
+                vec![step("tex_down_sep", tex(), texb, &dst.buf, None, (dst.w.div_ceil(16), dst.h.div_ceil(8), 1))]
+            } else {
+                let mid = if quarter { self.down_mid } else { (dst.h, dst.w) };
+                let tab = down_table(&composed(self.hp, mid.0, dst.h), &composed(self.wp, mid.1, dst.w));
+                let tab = gpu.buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("fh_tex_down_weights"),
+                    contents: bytemuck::cast_slice(&tab),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                // f32 RGB planes: frame_state counts elements of the network's size
+                let n = (12 * dst.h * self.wp) as usize;
+                let tmp = self.down_cols.get_or_init(|| gpu.frame_state(n.div_ceil(gpu.esize()))).clone();
+                vec![
+                    step("tex_down_v", tex(), texb, &tmp, Some(&tab), (self.wp.div_ceil(64), dst.h, 1)),
+                    step(
+                        "tex_down_h",
+                        tmp.binding(),
+                        Binding::Buffer(tmp.size()),
+                        &dst.buf,
+                        Some(&tab),
+                        (dst.w.div_ceil(8), dst.h, 1),
+                    ),
+                ]
             }
-        }))
+        });
+        steps.iter().map(clone_step).collect()
     }
     /// the tex_out step into output slot `slot` (whose texture view is `view`), cached
     pub fn tex_out_cached(&self, gpu: &Gpu, slot: usize, view: &wgpu::TextureView) -> Step {
@@ -440,7 +476,7 @@ impl SessionExt {
         if let Some(c) = self.carry.as_ref().filter(|_| carried) {
             // the copies go first: they read frame B's buffers before this pair writes them
             s.extend(c.copies.iter().map(clone_step));
-            s.push(self.tex_down_cached(gpu, b.0, b.1, true));
+            s.extend(self.tex_down_cached(gpu, b.0, b.1, true));
             self.age_step(gpu, a, b, &mut s);
             let keep = |i: usize| !c.skip.get(i).copied().unwrap_or(false);
             s.extend(self.plan_pair.iter().enumerate().filter(|(i, _)| keep(*i)).map(|(_, st)| clone_step(st)));
@@ -448,8 +484,8 @@ impl SessionExt {
         }
         if self.fast.is_some() {
             if self.env.contains_key("fast:ai") {
-                s.push(self.tex_down_cached(gpu, a.0, a.1, false));
-                s.push(self.tex_down_cached(gpu, b.0, b.1, true));
+                s.extend(self.tex_down_cached(gpu, a.0, a.1, false));
+                s.extend(self.tex_down_cached(gpu, b.0, b.1, true));
             } else {
                 s.push(self.tex_in_cached(gpu, a.0, a.1, false));
                 s.push(self.tex_in_cached(gpu, b.0, b.1, true));
@@ -563,6 +599,7 @@ impl SessionExt {
             let p = params();
             let mask = self.env.get("mask").map_or(&gpu.zero, |m| &m.buf);
             let state = &self.env["static:state"].buf;
+            let old = &self.env["fast:old"].buf;
             let pb = gpu.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("fh_age_params"),
                 contents: bytemuck::bytes_of(&p),
@@ -585,12 +622,14 @@ impl SessionExt {
                         binding: 9,
                         resource: wgpu::BindingResource::Sampler(&self.fast.as_ref().expect("fast render").0),
                     },
+                    wgpu::BindGroupEntry { binding: 10, resource: old.binding() },
                 ],
             });
             Step::Compute {
                 pipe: "keep_static_age_tex",
                 bg,
-                groups: workgroups_2d(swp, shp, 1),
+                // four 8 x 8 tiles a workgroup (keep_static_age_tex.wgsl)
+                groups: (swp.div_ceil(32), shp.div_ceil(8), 1),
                 meta: meta(
                     vec![
                         Binding::Texture(self.w, self.h),
@@ -603,9 +642,10 @@ impl SessionExt {
                         Binding::Buffer(pix.size()),
                         Binding::Buffer(own.size()),
                         Binding::Sampler,
+                        Binding::Buffer(old.size()),
                     ],
                     bytemuck::bytes_of(&p),
-                    [&*age.buf, &**mask, &**state, &**near, &**pix, &**own, &pb],
+                    [&*age.buf, &**mask, &**state, &**near, &**pix, &**own, &**old, &pb],
                     None,
                 ),
             }
@@ -617,7 +657,8 @@ impl SessionExt {
             let state = &self.env["static:state"].buf;
             // four 8 x 8 tiles a workgroup (keep_static_lock.wgsl)
             let lock = (swp.div_ceil(32), shp.div_ceil(8), 1);
-            [gpu.compute_step_ex("keep_static_lock", &[state], bytemuck::bytes_of(&p), &age.buf, &[own], lock)]
+            let old = &self.env["fast:old"].buf;
+            [gpu.compute_step_ex("keep_static_lock", &[state], bytemuck::bytes_of(&p), &age.buf, &[own, old], lock)]
         });
         s.extend(steps.iter().map(clone_step));
         if let Some(tiles) = self.env.get("fast:tiles") {
@@ -630,12 +671,11 @@ impl SessionExt {
             if let Some(smask) = self.env.get("fast:smask") {
                 let mut c = self.mask_step.borrow_mut();
                 s.push(clone_step(c.get_or_insert_with(|| {
-                    let min_age = age.scale.to_bits();
-                    let p = [sw, sh, swp, tiles.w, smask.w, min_age, 0, 0];
-                    let groups = (1, sh, 1);
+                    let p = [sw, sh, smask.w, 0];
+                    let groups = (smask.w.div_ceil(64), sh, 1);
                     gpu.compute_step(
-                        "static_mask",
-                        &[&age.buf, &tiles.buf],
+                        "static_mask_bits",
+                        &[&self.env["fast:old"].buf],
                         bytemuck::cast_slice(&p),
                         &smask.buf,
                         groups,
@@ -662,4 +702,58 @@ impl SessionExt {
         self.set_t(gpu, t);
         gpu.replay(&self.mid_steps(gpu, slot, out));
     }
+}
+
+/// The antialiased bilinear downscale of `n_in` samples to `n_out` along one axis (= torch interpolate antialias=True,
+/// interp.wgsl and tex_down*.wgsl): each output's first input and normalized weights, in their f32 arithmetic.
+fn antialiased(n_in: u32, n_out: u32) -> Vec<(u32, Vec<f32>)> {
+    let s = n_in as f32 / n_out as f32;
+    let fs = s.max(1.0);
+    (0..n_out)
+        .map(|o| {
+            let c = (o as f32 + 0.5) * s;
+            let lo = ((c - fs + 0.5).floor() as i64).max(0) as u32;
+            let hi = ((c + fs + 0.5).floor() as i64).min(n_in as i64) as u32;
+            let w: Vec<f32> = (lo..hi).map(|x| (1.0 - ((x as f32 + 0.5 - c) / fs).abs()).max(0.0)).collect();
+            let sum: f32 = w.iter().sum();
+            (lo, w.iter().map(|v| v / sum).collect())
+        })
+        .collect()
+}
+
+/// `n0` -> `n1` -> `n2` as one filter: two antialiased downscales in a row are linear, so they compose into one
+/// weight per input sample. `n1 == n2` is the single downscale.
+fn composed(n0: u32, n1: u32, n2: u32) -> Vec<(u32, Vec<f32>)> {
+    let first = antialiased(n0, n1);
+    if n1 == n2 {
+        return first;
+    }
+    antialiased(n1, n2)
+        .into_iter()
+        .map(|(lo2, w2)| {
+            let rows = &first[lo2 as usize..lo2 as usize + w2.len()];
+            let lo = rows.iter().map(|r| r.0).min().unwrap_or(0);
+            let hi = rows.iter().map(|r| r.0 + r.1.len() as u32).max().unwrap_or(0);
+            let mut w = vec![0f32; (hi - lo) as usize];
+            for (b, (l1, w1)) in w2.iter().zip(rows) {
+                for (i, a) in w1.iter().enumerate() {
+                    w[(l1 - lo) as usize + i] += b * a;
+                }
+            }
+            (lo, w)
+        })
+        .collect()
+}
+
+/// tex_down_v.wgsl's `tab`: (start, count, offset) per output row then per output column, then the weights' bits.
+fn down_table(rows: &[(u32, Vec<f32>)], cols: &[(u32, Vec<f32>)]) -> Vec<u32> {
+    let mut head = Vec::with_capacity(3 * (rows.len() + cols.len()));
+    let mut weights = Vec::new();
+    let base = (3 * (rows.len() + cols.len())) as u32;
+    for (lo, w) in rows.iter().chain(cols) {
+        head.extend([*lo, w.len() as u32, base + weights.len() as u32]);
+        weights.extend(w.iter().map(|v| v.to_bits()));
+    }
+    head.extend(weights);
+    head
 }

@@ -6,6 +6,8 @@ struct P { w: u32, h: u32, wp: u32, hp: u32, thr: f32, min_age: f32, use_mask: u
 @group(0) @binding(1) var<storage, read_write> ages: array<f16>;
 @group(0) @binding(2) var<uniform> p: P;
 @group(0) @binding(3) var<storage, read_write> own: array<f16>;   // per tile, its largest age
+// the fast path (2 planes): keep_static_age_tex.wgsl's bits of the ages reaching min_age, here those raised to it
+@group(0) @binding(4) var<storage, read_write> old: array<atomic<u32>>;
 
 const LOCK: f32 = 4.0;
 const REACH: i32 = 3;
@@ -46,6 +48,8 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
             let both = f32(state[o]);
             if (both - floor(both / 256.0) * 256.0 >= 1.0) {
                 ages[o] = max(ages[o], f16(p.min_age));
+                let x = x0 + j;
+                if (p.planes == 2u && x < p.w) { atomicOr(&old[y * ((p.wp + 31u) / 32u) + x / 32u], 1u << (x % 32u)); }
             }
         }
     }
