@@ -19,8 +19,8 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
   memory segments, and writes a bit per position of whether its age reaches the protecting age; the mask the fast
   render reads (`static_mask_bits`, which replaces `static_mask`) is made from those bits, three words a word instead
   of three ages a pixel. Frames unchanged.
-- The kernel names `kernel_wgsl` and `precompile` know gain `tex_down_v`, `tex_down_h` and `static_mask_bits` and lose
-  `static_mask`; a host's recorded list with the old name skips it, as with any name that is not a kernel.
+- `kernel_wgsl` and `precompile` know the new kernels `tex_down_v`, `tex_down_h` and `static_mask_bits`, and no longer
+  `static_mask`: a host's recorded list with the old name skips it, as with any name that is not a kernel.
 
 ## [0.20.1] - 2026-12-12
 
