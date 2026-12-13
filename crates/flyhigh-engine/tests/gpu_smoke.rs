@@ -490,3 +490,77 @@ fn zero_input_channels_leave_a_tiled_conv_unchanged() {
     }
     assert_eq!(runs, 104);
 }
+
+// a coarse cascade level can have a plane of an odd size, or of one not a multiple of 4 (1440 x 1080 and 2560 x 1080
+// on precise motion): the concat and the split-K reduce must address it by element
+#[test]
+#[ignore]
+fn odd_planes_concat_and_reduce_like_even_ones() {
+    use flyhigh_engine::{ConvArgs, Tensor, TiledOpts};
+    let Some(e) = engine() else { return };
+    let gpu = &e.gpu;
+    let noise = |n: u32, k: u32| -> Vec<f32> {
+        (0..n).map(|i| ((i.wrapping_mul(k) >> 7) % 1000) as f32 / 1000.0 - 0.5).collect()
+    };
+    for (h, w) in [(15u32, 27u32), (25, 59), (25, 46)] {
+        let (a, b) = (noise(5 * h * w, 7919), noise(4 * h * w, 104729));
+        let ta = Tensor { buf: gpu.buf(&a), c: 3, h, w, c0: 2, scale: 1.0 };
+        let tb = Tensor { buf: gpu.buf(&b), c: 3, h, w, c0: 1, scale: 0.5 };
+        let (out, steps) = gpu.concat(&[ta.clone(), tb.clone()]);
+        gpu.replay(&steps);
+        gpu.wait();
+        let got = gpu.readback(&out.buf, out.n());
+        let n = (h * w) as usize;
+        let want: Vec<f32> = a[2 * n..5 * n].iter().copied().chain(b[n..4 * n].iter().map(|v| v * 0.5)).collect();
+        assert_eq!(got.len(), want.len());
+        let bad = got.iter().zip(&want).filter(|(g, w)| (*g - *w).abs() > 1e-3).count();
+        assert_eq!(bad, 0, "concat at {h} x {w}: {bad} of {} elements", got.len());
+
+        let (cin, cout) = (279u32, 96u32);
+        let x = Tensor { buf: gpu.buf(&noise(cin * h * w, 613)), c: cin, h, w, c0: 0, scale: 1.0 };
+        let (bb, kp, np) =
+            gpu.buildb(&noise(cout * cin * 9, 31).iter().map(|v| v * 0.1).collect::<Vec<_>>(), cin, cout);
+        let (bias, slope) = (gpu.buf(&noise(cout, 37)), gpu.buf(&noise(cout, 41)));
+        let args = ConvArgs { x: &x, weights: &bb, bias: &bias, slope: &slope, cin, cout, kp, np, cinp: 0, stride: 1 };
+        let run = |ks: u32| {
+            let opts = TiledOpts { variant: 0, ks, tn_small: 32, zero: (0, 0) };
+            let (out, steps) = gpu.conv_tiled_with(&args, opts, None);
+            gpu.replay(&steps);
+            gpu.wait();
+            gpu.readback(&out.buf, out.n())
+        };
+        let one = run(1);
+        for ks in [0, 2, 4, 8] {
+            let split = run(ks);
+            assert!(
+                split.iter().zip(&one).all(|(a, b)| (a - b).abs() <= 1e-2 * b.abs().max(1.0)),
+                "split {ks} at {h} x {w} differs from no split"
+            );
+        }
+    }
+}
+
+// the shortest protection (one static pair) must still leave every moving pixel to the interpolation
+#[test]
+#[ignore]
+fn keep_static_for_one_frame_leaves_motion_alone() {
+    let Some(e) = engine() else { return };
+    for fast in [false, true] {
+        let run = |keep: bool| {
+            let mut o = Options::new(W, H);
+            o.keep_static = keep;
+            o.static_frames = 1;
+            o.fast_render = fast;
+            let mut g = Generator::new(&e, o).unwrap();
+            let mut last = Vec::new();
+            for i in 0..4 {
+                if let Some(f) = g.push(&e, &frame(i as f32 * 8.0), 2).unwrap().into_iter().find(|f| !f.real) {
+                    last = f.rgba;
+                }
+            }
+            last
+        };
+        let d = mae(&run(true), &run(false));
+        assert!(d < 0.05, "fast render {fast}: protection on a pan moved the picture by MAE {d:.3}");
+    }
+}

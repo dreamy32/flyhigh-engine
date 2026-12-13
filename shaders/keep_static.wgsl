@@ -11,7 +11,9 @@ struct P { w: u32, h: u32, wp: u32, hp: u32, thr: f32, min_age: f32, use_mask: u
 fn apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= q.w || gid.y >= q.h) { return; }
     let o = gid.y * q.wp + gid.x;
-    let k = clamp((f32(ages[o]) - q.min_age + 2.0) / 2.0, 0.0, 1.0);
+    // age 0 is a pixel that changed in this pair: no share of the mean even at the shortest ramp (frames 1)
+    let ag = f32(ages[o]);
+    let k = select(0.0, clamp((ag - q.min_age + 2.0) / 2.0, 0.0, 1.0), ag >= 1.0);
     if (k <= 0.0) { return; }
     let plane = q.hp * q.wp;
     for (var c = 0u; c < 3u; c++) {

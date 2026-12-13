@@ -37,8 +37,9 @@ impl Gpu {
     // one `chcopy` dispatch keeps the frame in one compute pass; a buffer copy would split it
     fn chcopy(&self, ins: &[&Tensor], first: (u32, u32), out: &Rc<Buffer>, dst0: u32, size: (u32, u32)) -> Step {
         let ((off0, nch0), (h, w)) = (first, size);
-        debug_assert!(!ins.is_empty() && ins.len() <= 7 && (h * w).is_multiple_of(2));
-        let hw2 = h * w / 2;
+        debug_assert!(!ins.is_empty() && ins.len() <= 7);
+        // an odd plane (a coarse cascade level) starts every other channel inside a u32 pair
+        let (kernel, plane) = if (h * w).is_multiple_of(2) { ("chcopy", h * w / 2) } else { ("chcopy_odd", h * w) };
         let mut ends = [u32::MAX; 7];
         let mut offs = [0u32; 7];
         let mut scl = [1f32; 7];
@@ -52,9 +53,9 @@ impl Gpu {
         for e in ends.iter_mut().skip(ins.len()) {
             *e = acc;
         }
-        let p = ChannelCopyParams { hw2, ctot: acc, e: ends, o: offs, dst0, s: scl, _a: 0, _b: 0, _c: 0, _d: 0 };
+        let p = ChannelCopyParams { hw2: plane, ctot: acc, e: ends, o: offs, dst0, s: scl, _a: 0, _b: 0, _c: 0, _d: 0 };
         let bufs: Vec<&Buffer> = (0..7).map(|k| if k < ins.len() { &*ins[k].buf } else { &*self.zero }).collect();
-        self.compute_step("chcopy", &bufs, bytemuck::bytes_of(&p), out, ((acc * hw2).div_ceil(256), 1, 1))
+        self.compute_step(kernel, &bufs, bytemuck::bytes_of(&p), out, ((acc * plane).div_ceil(256), 1, 1))
     }
     pub fn slice(&self, x: &Tensor, a: u32, b: u32) -> OpOutput {
         (x.view(a, b), vec![])

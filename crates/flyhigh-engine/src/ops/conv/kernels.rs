@@ -187,6 +187,11 @@ impl Gpu {
         if let Some(v) = std::env::var("FH_KSPLIT").ok().and_then(|s| s.parse::<u32>().ok()) {
             ksplit = v.max(1).min(kt_count.max(1));
         }
+        // the reduce takes four outputs of one channel a thread: a plane of a size not a multiple of 4 (a coarse
+        // cascade level) gets no split
+        if !m.is_multiple_of(4) {
+            ksplit = 1;
+        }
         // partials are f32 [z][n][m]: keep them under 32 MB (big-M convs never need the split anyway)
         while ksplit > 1 && (ksplit * cout * m) as u64 * 4 > 32 << 20 {
             ksplit -= 1;
@@ -201,7 +206,6 @@ impl Gpu {
             let s = self.compute_step_ex(ker, &ins, bytemuck::bytes_of(&ip), &out, &[&self.zero, resb], (gx, gy, 1));
             return (Tensor { buf: out, c: cout, h: hout, w: wout, c0: 0, scale: 1.0 }, vec![s]);
         }
-        debug_assert!(m.is_multiple_of(4), "split-K reduce works on vec4 runs along m");
         let part = self.alloc_f32((ksplit * cout * m) as usize);
         self.note_scratch(&part);
         let s1 = self.compute_step_ex(ker, &ins, bytemuck::bytes_of(&ip), &out, &[&part, resb], (gx, gy, ksplit));

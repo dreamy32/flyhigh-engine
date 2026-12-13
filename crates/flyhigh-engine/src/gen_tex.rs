@@ -448,15 +448,24 @@ impl GenTex {
         anyhow::ensure!(!self.slots.contains(&slot), "input slot {slot} holds a frame the generator still reads");
         self.ins[slot] = stand_in(gpu.input_texture_l(1, 1, "fh_removed"));
         self.in_slots[slot] = Slot { _charge: None, removed: true };
-        self.sess.iter().for_each(SessionExt::forget_slots);
+        self.forget_slots();
         Ok(())
+    }
+    fn forget_slots(&self) {
+        self.sess.iter().for_each(SessionExt::forget_slots);
+        if let Some(pan) = &self.pan {
+            pan.borrow_mut().forget_slots();
+        }
+        if let Some(sc) = &self.scratch {
+            sc.forget_slots();
+        }
     }
     /// `remove_input` for an output slot.
     pub fn remove_output(&mut self, gpu: &Gpu, out: usize) -> Result<()> {
         anyhow::ensure!(self.has_output(out), "no output slot {out}");
         self.outs[out] = stand_in(gpu.output_texture_l(1, 1, "fh_removed"));
         self.out_slots[out] = Slot { _charge: None, removed: true };
-        self.sess.iter().for_each(SessionExt::forget_slots);
+        self.forget_slots();
         Ok(())
     }
     /// Writes the protection mask (`TexOptions::protection_mask`) into every session of the generator.

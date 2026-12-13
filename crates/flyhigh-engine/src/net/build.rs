@@ -542,8 +542,16 @@ pub fn build(ops: &[Value], env: &mut HashMap<String, Tensor>, plan: &mut Vec<St
                 g.film(&h, &gv)
             }
             "render_pix" => {
-                let (a, b, rt) = (mat(t(env, 0), plan), mat(t(env, 1), plan), mat(t(env, 4), plan));
+                let (a, b) = (mat(t(env, 0), plan), mat(t(env, 1), plan));
                 let (ftq, vtq) = (t(env, 2), t(env, 3));
+                // without refine nothing makes the residual before this render: zeros, as the session adds later
+                let rt = match env.contains_key(&ins[4]) {
+                    true => mat(t(env, 4), plan),
+                    false => {
+                        let buf = g.zeroed((3 * ftq.h * ftq.w) as usize);
+                        Tensor { buf, c: 3, h: ftq.h, w: ftq.w, c0: 0, scale: 1.0 }
+                    }
+                };
                 g.render_ex_to(
                     &RenderInputs { a: &a, b: &b, flow: &ftq, vis: &vtq, residual: &rt },
                     &RenderOpts {

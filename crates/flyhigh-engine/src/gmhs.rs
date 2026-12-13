@@ -278,6 +278,10 @@ impl CadenceScratch {
             steps: RefCell::new(HashMap::new()),
         })
     }
+    /// The composite binds an output slot's texture by index: a removed slot's index can come back with another.
+    pub fn forget_slots(&self) {
+        self.steps.borrow_mut().clear();
+    }
     fn cached(&self, key: (u8, usize, usize), build: impl FnOnce() -> Vec<Step>) -> Vec<Step> {
         let mut c = self.steps.borrow_mut();
         c.entry(key).or_insert_with(build).iter().map(clone_step).collect()

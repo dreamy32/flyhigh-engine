@@ -128,7 +128,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pp.use_static != 0u && (raw > 0.0 || oldest(sx, sy) > pp.min_age - 2.0)) {
         let own = 0.5 * (textureLoad(tex_a, vec2<i32>(i32(x), i32(y)), 0).rgb + textureLoad(tex_b, vec2<i32>(i32(x), i32(y)), 0).rgb);
         c = mix(c, own, raw);
-        let k = clamp((f32(age[sy * pp.swp + sx]) - pp.min_age + 2.0) / 2.0, 0.0, 1.0);
+        // age 0 is a pixel that changed in this pair: no share of the mean even at the shortest ramp (frames 1)
+        let ag = f32(age[sy * pp.swp + sx]);
+        let k = select(0.0, clamp((ag - pp.min_age + 2.0) / 2.0, 0.0, 1.0), ag >= 1.0);
         c = mix(c, own, k);
     }
     textureStore(dst, vec2<i32>(i32(x), i32(y)), vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));

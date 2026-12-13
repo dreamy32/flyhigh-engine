@@ -5,6 +5,21 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- Precise motion on frames whose coarse motion level has an odd number of positions, among them 1440 x 1080 (4:3
+  video at 1080p) and 2560 x 1080 (21:9): the channel concat addressed that level by pairs of values, so every other
+  channel started one value off and the motion was wrong over the whole frame. Such planes now take a concat of one
+  value a thread (`chcopy_odd`, in the kernel and precompile lists). A plane whose size is not a multiple of 4 also
+  no longer takes the split-K convolution, whose finish reads four outputs of one channel at a time.
+- A Session without the residual head (`refine` off) and the exact render at the frame size (frames up to 960 px, or
+  `Internal::Frame`) stopped while building its plan: the render now reads zeros there, as the plan already gave
+  every other render.
+- Static protection with `frames` 1 mixed the sources' mean into half of every moving pixel; a pixel that changed in
+  the pair now takes no share at any setting. Frames at 2 or more are unchanged.
+- Removing an input or an output slot left the periodic-structure repair's pan correction (`repair` 2) and the
+  cadence composite with steps bound to the removed textures, which a slot added at the same index could then hit.
+
 ## [0.21.0] - 2026-12-13
 
 ### Changed

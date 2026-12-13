@@ -51,6 +51,12 @@ impl PanRepair {
         }
     }
 
+    /// The cached steps bind slot textures by index: a removed slot's index can come back with another texture.
+    pub(crate) fn forget_slots(&mut self) {
+        self.searches.clear();
+        self.renders.clear();
+    }
+
     pub(crate) fn search(&mut self, gpu: &Gpu, pair: usize, a: Input<'_>, b: Input<'_>, plan: &mut Vec<Step>) {
         let (w, h) = self.size;
         let steps = self.searches.entry((pair, a.0, b.0)).or_insert_with(|| {

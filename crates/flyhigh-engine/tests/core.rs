@@ -342,3 +342,46 @@ fn nearest_source_keeps_what_static_protection_holds() {
     eprintln!("still text over a pan, MAE: nearest source off {off:.2}, on {on:.2}");
     assert!(on <= off + 0.1, "the nearer source does not move what static protection holds: {on:.2} against {off:.2}");
 }
+
+// the full-size render without the residual head: the render reads zeros where refine would have written
+#[test]
+#[ignore]
+fn a_session_without_refine_renders_at_the_frame_size() {
+    let Some(e) = engine() else { return };
+    let m = Model::from_dir(&model_dir()).unwrap();
+    let mut s = Session::new(&e, &m, &SessionOptions { refine: false, ..SessionOptions::new(W, H) }).unwrap();
+    check_inbetween(&e, &mut s);
+}
+
+// precise motion's coarse level has an odd plane at 1440 x 1080 (4:3 video at 1080p) and 2560 x 1080 (21:9)
+#[test]
+#[ignore]
+fn precise_motion_on_4_3_and_21_9_frames_lies_on_the_middle() {
+    let Some(e) = engine() else { return };
+    let m = Model::from_dir(&model_dir()).unwrap();
+    let frame = |w: u32, h: u32, dx: f32| -> Vec<u8> {
+        let mut v = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let (u, q) = ((x as f32 - dx) * 0.07, y as f32 * 0.05);
+                let o = ((y * w + x) * 4) as usize;
+                v[o] = (128.0 + 100.0 * u.sin() * (q * 0.3).cos()) as u8;
+                v[o + 1] = (128.0 + 100.0 * (u * 0.7 + q).cos()) as u8;
+                v[o + 2] = (128.0 + 90.0 * (u * 1.3 - q * 0.6).sin()) as u8;
+            }
+        }
+        v
+    };
+    for (w, h) in [(1440u32, 1080u32), (2560, 1080)] {
+        let o = SessionOptions { precise_motion: PreciseMotion::On, ..SessionOptions::new(w, h) };
+        let mut s = Session::new(&e, &m, &o).unwrap();
+        let (a, b, out) = (s.add_input(), s.add_input(), s.add_output());
+        s.write_rgba(a, &frame(w, h, 0.0)).unwrap();
+        s.write_rgba(b, &frame(w, h, 12.0)).unwrap();
+        s.pair(a, b).unwrap();
+        s.mid(0.5, out).unwrap();
+        let got = s.read_rgba(out).unwrap().block(e.gpu()).unwrap();
+        let err = mae(&got, &frame(w, h, 6.0));
+        assert!(err < 0.5, "{w} x {h}: MAE to the true middle {err:.2}");
+    }
+}
