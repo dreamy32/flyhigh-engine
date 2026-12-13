@@ -19,8 +19,11 @@ fn precise_motion_takes_the_800_line_rung_above_960_px() {
     assert_eq!(precise_internal(2560, 1440), (1408, 800));
     assert_eq!(precise_internal(3840, 2160), (1408, 800));
     assert_eq!(precise_internal(1600, 900), (1408, 800));
-    assert_eq!(precise_internal(1280, 720), (1280, 720)); // not applied: the frame itself
-    assert!(!precise_applies(1280, 720) && precise_applies(1600, 900));
+    assert_eq!(precise_internal(1280, 960), (1056, 800));
+    assert_eq!(precise_internal(1280, 720), (1280, 720));
+    assert_eq!(precise_internal(1024, 768), (1024, 768));
+    assert_eq!(precise_internal(960, 540), (960, 540)); // not applied: the frame itself
+    assert!(precise_applies(1024, 768) && !precise_applies(960, 720));
 }
 
 #[test]

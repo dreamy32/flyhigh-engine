@@ -66,7 +66,7 @@ impl FhEngineOptions {
 /// (default 8) and `static_tolerance` (default 4); `fast_render` 1 = render from the source textures; `linear_t` 1 =
 /// with fast_render, the t-dependent network once per pair; `keep_maps` 1 = keep the repair maps (the Stream's
 /// cadence); `tune` NULL or the autotune table text; `nearest_source` 1 = the nearer source frame where the warps
-/// disagree over a region (exact render only), `precise_motion` 1 = two-level motion above 1280 px, 2 = auto: a
+/// disagree over a region (exact render only), `precise_motion` 1 = two-level motion above 960 px, 2 = auto: a
 /// stream keeps it when its pair fits `precise_budget_ms` (measured at `fh_stream_warm_up`; 0 = the default);
 /// `precise_iterations` 1..3 refinements of precise motion, where auto starts (0 = three); `skip_refine` 1 leaves the
 /// residual head of the t-dependent network out (0 runs it); `static_cell` 2 = static protection on 2 x 2 cells (fast

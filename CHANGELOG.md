@@ -5,6 +5,13 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Precise motion applies to frames above 960 px on the long side (was 1280): 1280 x 720, 1024 x 768, 1280 x 960 and
+  the like took the plain pair stage on a 480-line picture, well below the frame, and lost the small and fast motion
+  that the frame size keeps. A frame of 800 lines or fewer runs it on half of itself and the frame. `auto` keeps it
+  only within `precise_budget_ms`, so a GPU without room for it stays on the plain stage.
+
 ## [0.21.1] - 2026-12-13
 
 ### Fixed

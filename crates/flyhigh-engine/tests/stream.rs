@@ -136,7 +136,7 @@ fn precise_auto_keeps_precise_motion_within_its_budget_only() {
     let core = flyhigh_engine::Engine::from_shared(e.gpu.clone());
     let model =
         Model::from_dir(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("models")).unwrap();
-    // above 1280 px for precise motion to apply, a small internal size for a software adapter
+    // above 960 px for precise motion to apply, a small internal size for a software adapter
     let (w, h) = (1408, 320);
     let open = |budget_ms| {
         let session = SessionOptions {

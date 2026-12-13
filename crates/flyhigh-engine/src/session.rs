@@ -139,8 +139,9 @@ pub struct SessionOptions {
     /// option does nothing there. The environment variable `FH_NEAR=1` sets the default to on.
     #[option(default = "off", values = "on, off", c = "nearest_source (0, 1)")]
     pub nearest_source: bool,
-    /// Frames above 1280 px on the long side: the motion is found on a 400-line picture and refined on an 800-line
-    /// one (`internal` `Auto` picks that size), instead of one pass at 480 lines. More precise motion for more GPU time:
+    /// Frames above 960 px on the long side: the motion is found on a 400-line picture and refined on an 800-line
+    /// one (`internal` `Auto` picks that size; a frame of 800 lines or fewer, on half of it and the frame itself),
+    /// instead of one pass at 480 lines. More precise motion for more GPU time:
     /// with `fast_render` (and `linear_t`) only the pair stage costs more, each generated frame costs the same. No effect
     /// on smaller frames. The motion is refined three times on the 800-line picture. `auto`: a Stream keeps it when its
     /// pair fits `precise_budget_ms` (measured at the warm-up), refined twice when only that fits, else runs the plain
@@ -262,7 +263,7 @@ impl SessionOptions {
         tiers
     }
 
-    /// precise motion is in effect for these options (`precise_motion` on a frame above 1280 px)
+    /// precise motion is in effect for these options (`precise_motion` on a frame above 960 px)
     pub fn precise(&self) -> bool {
         self.precise_motion != PreciseMotion::Off && crate::options::precise_applies(self.width, self.height)
     }
@@ -391,7 +392,7 @@ pub struct SessionReport {
     pub protection_mask: bool,
     /// `nearest_source` in effect: asked for, and the exact render
     pub nearest_source: bool,
-    /// `precise_motion` in effect: asked for and a frame above 1280 px
+    /// `precise_motion` in effect: asked for and a frame above 960 px
     pub precise_motion: bool,
     pub inputs: usize,
     pub outputs: usize,

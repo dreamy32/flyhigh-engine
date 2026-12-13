@@ -252,13 +252,13 @@ pub fn precise_default() -> crate::PreciseMotion {
         _ => crate::PreciseMotion::Off,
     }
 }
-/// Whether precise motion applies to a frame: above 1280 px on the long side only, where its 800-line rung is
-/// smaller than the frame; smaller frames keep the plain pair stage.
+/// Whether precise motion applies to a frame: above 960 px on the long side, where the plain pair stage runs on 480
+/// lines, below the frame; frames up to 960 px already run at their own size.
 pub fn precise_applies(w: u32, h: u32) -> bool {
-    w.max(h) > 1280
+    w.max(h) > 960
 }
 /// The internal size of precise motion when the host gives none: the 800-line rung (aspect kept, multiples of 32),
-/// never above the frame. Half of it is the level the motion is found on, so the search range stays that of the
+/// never above the frame, so a frame of 800 lines or fewer keeps its own size. Half of it is the level the motion is found on, so the search range stays that of the
 /// 400-line picture while the result is refined on the 800-line one.
 pub fn precise_internal(w: u32, h: u32) -> (u32, u32) {
     if !precise_applies(w, h) {

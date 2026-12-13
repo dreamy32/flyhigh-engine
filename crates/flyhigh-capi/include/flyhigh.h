@@ -90,7 +90,7 @@ typedef struct FhSessionOptions {
     uint32_t protection_mask;   /* 1 = the host paints pixels never interpolated (fh_session_write_mask), with or without keep_static */
     const char* tune;           /* NULL or the autotune table text for this device and size */
     uint32_t nearest_source;    /* 1 = where the two warps disagree over a region, the nearer source frame alone (exact render only) */
-    uint32_t precise_motion;    /* 1 = above 1280 px, motion on 400 lines refined on 800 (more GPU time per pair); 2 = auto
+    uint32_t precise_motion;    /* 1 = above 960 px, motion on 400 lines refined on 800 (more GPU time per pair); 2 = auto
                                    (ABI 1.6): a stream keeps it when its pair fits precise_budget_ms, measured at fh_stream_warm_up (refined twice
                                    instead of three times when only that fits) */
     double   precise_budget_ms; /* precise_motion 2 or k 0: the most GPU ms a source frame may cost at x2, pair stage,

@@ -523,7 +523,7 @@ fn video_without_cadence_keeps_two_pairs_and_takes_the_fast_render() {
 #[test]
 #[ignore = "requires a GPU"]
 fn fast_render_with_precise_motion_matches_the_exact_render() {
-    // above 1280 px for the cascade, the internal size below the frame for the fast render
+    // above 960 px for the cascade, the internal size below the frame for the fast render
     let (w, h) = (1408, 320);
     let e = engine();
     let gpu = &e.gpu;
