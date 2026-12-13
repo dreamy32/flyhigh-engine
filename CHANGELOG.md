@@ -5,6 +5,8 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-13
+
 ### Fixed
 
 - Precise motion on frames whose coarse motion level has an odd number of positions, among them 1440 x 1080 (4:3
