@@ -5,6 +5,8 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-13
+
 ### Changed
 
 - Precise motion applies to frames above 960 px on the long side (was 1280): 1280 x 720, 1024 x 768, 1280 x 960 and
