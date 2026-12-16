@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 #define FH_ABI_MAJOR 1
-#define FH_ABI_MINOR 10
+#define FH_ABI_MINOR 11
 void         fh_abi_version(uint32_t* major, uint32_t* minor);
 /* ABI 1.4: the GPU scheduling priority of the whole process, 0 normal, 1 realtime (ahead of a game's frames). 1 set,
  * 0 where the platform has no such control (only Windows has), -1 error */
@@ -101,7 +101,16 @@ typedef struct FhSessionOptions {
                                    little softer on drawn content (ABI 1.9; 0 runs it, the default) */
     uint32_t static_cell;       /* 2 = static protection tests and keeps cells of 2 x 2 pixels: a quarter of its GPU time,
                                    fast_render only, no protection_mask (ABI 1.10; 0 or 1 = each pixel, the default) */
-    uint32_t reserved;          /* 0 */
+    uint32_t blend;             /* where the two warps disagree (ABI 1.11): 0 = FH_V1, a region takes one source by the
+                                   visibility vote around it, with linear_t the nearer one off the middle (needs
+                                   fast_render, else 2; the default); 1 = decisive, each pixel its own; 2 = soft,
+                                   weighted by visibility (a stream in video mode keeps 2) */
+    uint32_t skip_pin;          /* 1 = no FH_Pin: with fast_render, pixels that stand on the screen while the world
+                                   behind them moves keep the sources' mean (ABI 1.11; 0 keeps it, the default; a
+                                   stream in video mode leaves it out) */
+    uint32_t contrail;          /* FH_Contrail, models that bend the motion path (ABI 1.11): 0 = the bend, a learned one
+                                   faded out on large moves while the camera warp is on (the default); 1 = always;
+                                   2 = off (a stream in video mode leaves it out) */
 } FhSessionOptions;
 
 int          fh_session_options_init(FhSessionOptions* out, size_t size, uint32_t width, uint32_t height);
@@ -205,6 +214,9 @@ typedef struct FhWarpOptions {
     float lock_rel;             /* and by this share of the turned difference (default 0.3); higher locks fewer blocks */
     float lock_still;           /* and its difference in place stays under this (default 4/255) */
     float lock_still_rel;       /* and under this share of the turned difference (default 0.25) */
+    uint32_t middles;           /* 1 = with fast_render, a generated frame is drawn from the camera the mouse had at its own
+                                   moment instead of the blend of its sources' cameras (ABI 1.11; default 0) */
+    uint32_t reserved;          /* 0 */
 } FhWarpOptions;
 
 int          fh_warp_options_init(FhWarpOptions* out, size_t size);
@@ -319,7 +331,7 @@ int          fh_pacer_trace_json(const FhPacer* pacer, char* buf, size_t cap);  
 typedef struct FhOptions {
     uint32_t size;              /* sizeof the struct as the host built it: fh_options_init sets it */
     uint32_t width, height;     /* frame size (>= 64 x 64) */
-    uint32_t k;                 /* fine-flow iterations 1..3; 0 = auto (default): 2, or 1 on the coarse level of precise motion (ABI 1.7) */
+    uint32_t k;                 /* fine-flow iterations 1..3; 0 = auto (default): 2, or 1 on the coarse level of precise motion, at most the model's default_K (ABI 1.7) */
     uint32_t internal_w, internal_h;   /* network resolution; 0,0 = automatic (480-line rung above 960 px, else the frame) */
     uint32_t mode;              /* 0 realtime (default), 1 video (one frame of lookahead) */
     uint32_t repair;            /* periodic-structure repair: 0 off (default from ABI 1.7), 1 safe, 2 aggressive (drawn content) */
@@ -330,6 +342,10 @@ typedef struct FhOptions {
     uint32_t static_tolerance;  /* largest change, 0..255 levels, still counted as unchanged (default 4) */
     uint32_t fast_render;       /* 1 = render from the source textures (same quality, cheaper per generated frame) */
     uint32_t linear_t;          /* 1 = with fast_render: the t-dependent network once per pair, phases scaled linearly */
+    uint32_t blend;             /* realtime (ABI 1.11): as FhSessionOptions.blend; 0 = FH_V1 (the default) */
+    uint32_t skip_pin;          /* realtime (ABI 1.11): as FhSessionOptions.skip_pin; 0 keeps FH_Pin (the default) */
+    uint32_t contrail;          /* realtime (ABI 1.11): as FhSessionOptions.contrail; a generator has no camera warp,
+                                   so 0 (the default) bends as 1 does */
 } FhOptions;
 
 int          fh_options_init(FhOptions* out, size_t size, uint32_t width, uint32_t height);
@@ -340,6 +356,11 @@ void         fh_generator_destroy(FhGenerator* generator);                    /*
 int          fh_generator_warmup(const FhGenerator* generator);
 /* push one source frame; returns the number of output frames now queued (pop them before the next push), or -1 */
 int          fh_generator_push(FhGenerator* generator, const uint8_t* rgba, size_t len, uint32_t factor);
+/* realtime: push one source frame and queue the in-betweens at the n phases in (0, 1), in that order, then the frame
+ * itself (the first push queues only the frame); returns as fh_generator_push, -1 in video mode or for a phase
+ * outside (0, 1) (ABI 1.11) */
+int          fh_generator_push_at(FhGenerator* generator, const uint8_t* rgba, size_t len, const float* phases,
+                                  size_t n);
 /* pop the next output frame into rgba (cap >= width*height*4); 1 = frame written (phase / real filled, either may be
  * NULL), 0 = queue empty, -1 = error */
 int          fh_generator_pop(FhGenerator* generator, uint8_t* rgba, size_t cap, float* phase, int* real);

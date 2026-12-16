@@ -215,8 +215,8 @@ pub struct NetOpts {
     /// bicubic source sampling in the render kernel (false = bilinear)
     pub cubic: bool,
     /// static protection: pixels that stayed the same for the last `static_frames` source pairs (a HUD, burnt-in
-    /// subtitles, a logo) are taken from the sources instead of the network (keep_static.wgsl). The age lives in the
-    /// session, so it counts the pairs that session ran (video mode rotates three sessions: every third pair).
+    /// subtitles, a logo) are taken from the sources instead of the network (keep_static.wgsl). A generator's pair
+    /// sessions share the counters, so they see every pair once, in order.
     pub keep_static: bool,
     /// static protection: consecutive unchanged source pairs before a pixel is protected (1..255)
     pub static_frames: u32,
@@ -231,8 +231,18 @@ pub struct NetOpts {
     pub protection_mask: bool,
     /// decisive blend in the render: where the two warped frames disagree, one of them instead of their blend
     pub decisive: bool,
+    /// the decisive blend's coherent pick (FH_V1, pick.wgsl): the source is chosen by the visibility vote over a
+    /// region, feathered, instead of each pixel's own vote; without `decisive` it does nothing
+    pub coherent: bool,
+    /// FH_Contrail (`SessionOptions::contrail`), realtime only: a held frame of video reads as a stop.
+    pub contrail: bool,
+    /// a learned `contrail_plane` fades out on large moves while a Stream's camera warp is on (`Contrail::Mouse`)
+    pub contrail_gate: bool,
     /// still test in the render: a pixel that stayed (a HUD over a moving world) keeps the still pixels
     pub still: bool,
+    /// FH_Pin, the fast render's still test (`SessionOptions::pin`). Flat patches are left out: a thin fast object
+    /// crossing a still flat background between the frames would be erased by the sources' mean.
+    pub pin: bool,
     /// nearest-source regions after the render: where the warped frames disagree over a region, the nearer frame alone
     pub near: bool,
     /// pyramid levels of the pair stage (`model::graph::cascade`); 0 or 1 = the plain graph
@@ -243,6 +253,8 @@ pub struct NetOpts {
     pub refine: bool,
     /// static protection on 2 x 2 cells of the frame (`StaticProtection::cell`), the fast render only
     pub static_half: bool,
+    /// the model's fourth visibility class (in place): render flag bit 4
+    pub vis4: bool,
 }
 /// The default of `SessionOptions::precise_motion`: off; FH_PRECISE=1 turns it on, FH_PRECISE=auto to auto.
 pub fn precise_default() -> crate::PreciseMotion {
@@ -258,8 +270,8 @@ pub fn precise_applies(w: u32, h: u32) -> bool {
     w.max(h) > 960
 }
 /// The internal size of precise motion when the host gives none: the 800-line rung (aspect kept, multiples of 32),
-/// never above the frame, so a frame of 800 lines or fewer keeps its own size. Half of it is the level the motion is found on, so the search range stays that of the
-/// 400-line picture while the result is refined on the 800-line one.
+/// never above the frame, so a frame of 800 lines or fewer keeps its own size. Half of it is the level the motion is
+/// found on, so the search range stays that of the 400-line picture while the result is refined on the 800-line one.
 pub fn precise_internal(w: u32, h: u32) -> (u32, u32) {
     if !precise_applies(w, h) {
         return (w, h);
@@ -269,6 +281,15 @@ pub fn precise_internal(w: u32, h: u32) -> (u32, u32) {
     let rh = ((h as f64 * s / 32.0).round() as u32 * 32).max(64);
     (rw.min(w), rh.min(h))
 }
+/// The internal size of the full precise stage: the frame itself in multiples of 32, for frames above the 800-line rung
+/// of `precise_internal`; None where precise motion already runs at the frame's size or does not apply.
+pub fn precise_full_internal(w: u32, h: u32) -> Option<(u32, u32)> {
+    let full = ((w / 32 * 32).max(64), (h / 32 * 32).max(64));
+    (precise_applies(w, h) && full.1 > precise_internal(w, h).1).then_some(full)
+}
+/// The share of `precise_budget_ms` a source frame on the full precise stage must fit for a Stream to keep it: it
+/// costs more than the 800-line stage and gains only on some sources, so only a GPU with room to spare runs it.
+pub const PRECISE_FULL_BUDGET_SHARE: f64 = 0.5;
 /// Fine iterations on the lifted level of precise motion. Three follow small moving objects closer than two, at a sixth
 /// more GPU time for the pair; `PreciseMotion::Auto` steps down to two before it gives precise motion up.
 pub const PRECISE_ITERATIONS: u32 = 3;
@@ -295,20 +316,35 @@ pub fn cascade_default() -> (u32, [u32; 3]) {
     }
     (levels, iters)
 }
-/// The decisive blend: off by default, its patches at a failed motion look no better than the blend's fog;
-/// FH_BLEND=decisive turns it on for comparisons.
-pub fn decisive_default() -> bool {
-    std::env::var("FH_BLEND").is_ok_and(|v| v.trim() == "decisive")
+/// The default of `SessionOptions::blend`: FH_V1; FH_BLEND=soft or decisive for comparisons.
+pub fn blend_default() -> crate::Blend {
+    match std::env::var("FH_BLEND").as_deref().map(str::trim) {
+        Ok("soft") => crate::Blend::Soft,
+        Ok("decisive") => crate::Blend::Decisive,
+        _ => crate::Blend::FhV1,
+    }
+}
+/// The default of `SessionOptions::contrail`: mouse; FH_CONTRAIL=off or on for comparisons.
+pub fn contrail_default() -> crate::Contrail {
+    match std::env::var("FH_CONTRAIL").as_deref().map(str::trim) {
+        Ok("off") => crate::Contrail::Off,
+        Ok("on") => crate::Contrail::On,
+        _ => crate::Contrail::Mouse,
+    }
 }
 /// The default of `SessionOptions::nearest_source`: off, FH_NEAR=1 turns it on. The regions help on flicks the network
 /// cannot follow but cost quality on ordinary motion, so they stay off until a test separates the two.
 pub fn near_default() -> bool {
     std::env::var("FH_NEAR").is_ok_and(|v| v.trim() == "1")
 }
-/// The still test for hosts on the exact render (Session, Stream realtime); FH_STILL=0 turns it off for comparisons. The
-/// fast render and the model's reference render (`NetOpts::new`, the parity fixtures) have none.
+/// The still test for hosts on the exact render (Session, Stream realtime); FH_STILL=0 turns it off for comparisons.
+/// The fast render and the model's reference render (`NetOpts::new`, the parity fixtures) have none.
 pub fn still_default() -> bool {
     std::env::var("FH_STILL").map_or(true, |v| v.trim() != "0")
+}
+/// The default of `SessionOptions::pin`: on; FH_PIN=0 turns it off for comparisons.
+pub fn pin_default() -> bool {
+    std::env::var("FH_PIN").map_or(true, |v| v.trim() != "0")
 }
 /// Default `static_tolerance`: below 4 levels a pixel counts as unchanged (lossless capture: exactly equal; video:
 /// codec noise).
@@ -336,19 +372,30 @@ impl NetOpts {
             fast_render: false,
             protection_mask: false,
             decisive: false,
+            coherent: false,
+            contrail: false,
+            contrail_gate: false,
             still: false,
+            pin: false,
             near: false,
             cascade: cascade_for(false, PRECISE_ITERATIONS).0,
             cascade_iters: cascade_for(false, PRECISE_ITERATIONS).1,
             refine: true,
             static_half: false,
+            vis4: blob.vis4,
         }
     }
     /// The render's mode word (render.wgsl / render_tex.wgsl): bit 0 decisive blend, bit 1 still test, bit 2
-    /// nearest-source regions (`ops::render`, the exact render only). Bit 3 is the render's own: the age plane's tile
-    /// map is bound.
+    /// nearest-source regions (`ops::render`, the exact render only), bit 4 the fourth visibility class, bit 6 the
+    /// decisive blend's coherent pick and bit 7 FH_Pin (render_tex.wgsl only). Bit 3 is the render's own: the age plane's
+    /// tile map is bound; bit 8 the fast render's: the light-change statistics (photo_stats.wgsl) are bound.
     pub fn render_flags(&self) -> u32 {
-        self.decisive as u32 | (self.still as u32) << 1 | (self.near as u32) << 2
+        self.decisive as u32
+            | (self.still as u32) << 1
+            | (self.near as u32) << 2
+            | (self.vis4 as u32) << 4
+            | ((self.decisive && self.coherent) as u32) << 6
+            | (self.pin as u32) << 7
     }
     /// Something protects pixels: the automatic detection, the host's mask or both (the age pass runs).
     pub fn protects(&self) -> bool {

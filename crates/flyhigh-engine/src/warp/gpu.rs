@@ -48,9 +48,9 @@ impl Level {
 #[serde(default, deny_unknown_fields)]
 pub struct WarpOptions {
     /// The game's horizontal field of view: how a shift at the centre maps to a turn of the camera, and so how the
-    /// rest of the frame moves with it. 106 is a 90 degree vertical view at 16:9, the default of most shooters; set
-    /// the game's own (and the zoomed one while a scope is up), or the edges of a turned frame move too much or too
-    /// little.
+    /// rest of the frame moves with it. 106 is a 90 degree horizontal view at 4:3 widened to 16:9, the default of most
+    /// shooters; set the game's own (and the zoomed one while a scope is up), or the edges of a turned frame move too
+    /// much or too little.
     #[option(values = "10 to 170 degrees")]
     pub hfov_deg: f64,
     #[option(skip)]
@@ -76,6 +76,12 @@ pub struct WarpOptions {
     /// appeared and takes more of the world with it.
     #[option(values = "1 to 255")]
     pub lock_confirm: u32,
+    /// Realtime with the fast render, while the warp is on: each generated frame is moved from the blend of its source
+    /// frames' cameras to the camera the mouse had at its own moment, so a turn that speeds up or slows down between
+    /// two source frames shows where the camera was. Only what moves with the camera moves (a weapon or a HUD stays),
+    /// within the same render. The environment variable `FH_MOUSE_MIDDLE=1` sets the default to on.
+    #[option(default = "off", values = "on, off", c = "middles (0, 1)")]
+    pub middles: bool,
 }
 
 impl WarpOptions {
@@ -110,6 +116,7 @@ impl Default for WarpOptions {
             lock_still: 4.0 / 255.0,
             lock_still_rel: 0.25,
             lock_confirm: 2,
+            middles: std::env::var("FH_MOUSE_MIDDLE").is_ok_and(|v| v.trim() == "1"),
         }
     }
 }
@@ -224,6 +231,9 @@ pub struct WarpReport {
     pub hfov_deg: f64,
     /// The host protects some pixels (`SessionOptions::protection_mask`): their blocks are kept in place.
     pub host_mask: bool,
+    /// `WarpOptions::middles`
+    #[serde(default)]
+    pub middles: bool,
 }
 
 struct LevelBufs {
@@ -480,6 +490,7 @@ impl CameraWarp {
             gain_y: c.gain_y,
             hfov_deg: self.opts.hfov_deg,
             host_mask: self.host_mask.get(),
+            middles: self.opts.middles,
         }
     }
 
@@ -715,6 +726,14 @@ impl CameraWarp {
     pub fn decide(&mut self, gpu: &Gpu, t_frame: f64, now: f64) -> Shift {
         self.collect(gpu);
         self.calib.shift(t_frame, now).filter(|s| s.0.hypot(s.1) >= 0.25)
+    }
+
+    /// For an in-between at phase `t` of the sources that arrived at `ta` and `tb`: the shift to the camera of its
+    /// moment and the camera's image motion from A to B (`InputCalibrator::middle`), None while off or under a
+    /// quarter pixel.
+    pub fn decide_middle(&mut self, gpu: &Gpu, ta: f64, tb: f64, t: f64) -> Option<((f64, f64), (f64, f64))> {
+        self.collect(gpu);
+        self.calib.middle(ta, tb, t).filter(|m| m.0 .0.hypot(m.0 .1) >= 0.25)
     }
 
     /// `src` turned by a given image shift at the centre (pixels) into the warp's own texture.

@@ -21,7 +21,7 @@
 </div>
 
 FlyHigh Engine generates new frames between the frames of a game, a video or a capture, on the GPU, in real time.
-It runs the FlyHighFG network and is written in Rust and WGSL on top of `wgpu`, so the same engine runs in a native
+It runs the FlyHighFG networks and is written in Rust and WGSL on top of `wgpu`, so the same engine runs in a native
 application and in a web page.
 
 <div align="center">
@@ -35,15 +35,16 @@ application and in a web page.
 
 ## What you get
 
-- Real time from 720p to 4K, with room to spare: a generated 1080p frame takes a small slice of a 60 fps frame budget
+- Real time from 720p to 4K: a generated 1080p frame takes about 2.4 ms of GPU time on an RTX 4060 Ti
   ([numbers](#performance)).
-- Small: 776 k parameters, 1.5 MB of weights, a 1 MB wasm module. Everything a browser downloads is under 3 MB.
+- Small: 245 k to 776 k parameters and 0.5 to 1.5 MB of weights per model, a 1 MB wasm module. Everything a browser
+  downloads for one model is under 3 MB.
 - One Rust crate and one set of WGSL kernels: Vulkan, DX12 and Metal natively, WebGPU in Chrome, Edge and Firefox.
 - A GPU-only path: frames go from capture or decode to display without leaving the GPU.
 - The whole product in the engine, as layers: the Core generates a frame between two frames, the Stream turns
   timestamped frames into intervals (scene cuts, held frames, anime cadence), the Pacer decides what to present on
   each display tick and what to generate for the next ones. Hosts stay thin.
-- Every heuristic is an option with a documented default and a field in the engine's report
+- What a host may want to tune is an option with a documented default and a field in the engine's report
   ([options](docs/options.md), generated from the code).
 - Keeps fences and window grids steady during camera pans, protects HUDs and subtitles, re-times anime drawn on twos.
 - Rust, C and JavaScript APIs, with Python and C++ bindings over the C ABI.
@@ -156,16 +157,18 @@ Then read the [integration guide](docs/integration.md): presenting and pacing, s
 | | Linux | Vulkan | Experimental |
 | | macOS | Metal | Experimental (CI only) |
 
-The browser is the primary target today: Chrome and Firefox are tested on every change through the reference web
-host. Native hosts work and are measured, but the native pacing for games is still being designed, so they stay
-experimental until 1.0. The verified matrix with dated numbers: [platforms](docs/platforms.md).
+The browser is the primary target today: Chrome and Firefox are checked by hand on the reference web host (Chrome 156
+and Firefox 159 on 2026-11-02); CI builds the browser module on every change. Native hosts work and are measured, but
+the native pacing for games is still being designed, so they stay experimental until 1.0. The verified matrix with
+dated numbers: [platforms](docs/platforms.md).
 
 Runs the f16 kernels on GPUs with 16-bit float shaders (`shader-f16`) and the f32 kernels elsewhere; uses tensor
 cores on NVIDIA GPUs where the driver exposes them.
 
 ## Performance
 
-GPU time with the default settings on an RTX 4060 Ti (Vulkan, tensor-core kernels), measured with GPU timestamps:
+GPU time on an RTX 4060 Ti (Vulkan, tensor-core kernels; FlyHighFG as of 2026-10-29, network at 856x480, `k` 1,
+repair 1), measured with GPU timestamps:
 
 <div align="center">
 
@@ -218,7 +221,7 @@ Tests, CLI tools, developer settings: [development](docs/development.md). How th
 | `examples/c/` | a C host of the C ABI, with a `CMakeLists.txt` |
 | `bindings/` | tier-2 bindings over the C ABI: Python (ctypes) and C++ (header only) |
 | `shaders/` | all WGSL kernels, one copy for every target |
-| `models/` | the model: `graph.json`, the `flyhighfg.json` manifest, the f16 weights `flyhighfg.bin` |
+| `models/` | the models: FlyHighFG here (`graph.json`, the `flyhighfg.json` manifest, the f16 weights `flyhighfg.bin`), FlyHighFG2 and FlyHighFG2s in `flyhighfg2/` and `flyhighfg2s/` |
 | `bench/` | per-GPU performance and quality baselines |
 | `docs/` | [documentation](docs/README.md) and the [decision records](docs/decisions.md) |
 
@@ -238,10 +241,18 @@ JavaScript classes change additively. What changed is in the [changelog](CHANGEL
 
 ## Weights
 
-The weights ship in this repository: `models/flyhighfg.bin` (little-endian f16, 62 tensors, 776 k parameters) with
-its `models/flyhighfg.json` manifest and `models/graph.json`. They are licensed separately under CC BY-NC 4.0 (see
-`models/WEIGHTS_LICENSE.md`), not under the code's Apache 2.0 licence. Another checkpoint in the same format loads
-the same way ([model format](docs/model-format.md)).
+Three models ship in this repository, each an f16 blob (`flyhighfg.bin`) with its manifest (`flyhighfg.json`) and
+graph (`graph.json`):
+
+| Model | Directory | Parameters | Use |
+|---|---|---|---|
+| FlyHighFG | `models/` | 776 k | the default of the examples and tools |
+| FlyHighFG2 | `models/flyhighfg2/` | 768 k | games and video |
+| FlyHighFG2s | `models/flyhighfg2s/` | 245 k | games and video on GPUs too slow for FlyHighFG2 |
+
+Which one to run where is in [models/README.md](models/README.md). The weights are licensed separately under CC
+BY-NC 4.0 (see `models/WEIGHTS_LICENSE.md`), not under the code's Apache 2.0 licence. Another checkpoint in the same
+format loads the same way ([model format](docs/model-format.md)).
 
 ## Acknowledgments
 
@@ -250,7 +261,7 @@ the same way ([model format](docs/model-format.md)).
 <a href="https://cloudrift.ai#gh-light-mode-only"><img src="assets/sponsor-cloudrift-light.svg" alt="CloudRift" height="40"></a><a href="https://cloudrift.ai#gh-dark-mode-only"><img src="assets/sponsor-cloudrift-dark.svg" alt="CloudRift" height="40"></a>
 
 The FlyHighFG models this engine runs were trained and evaluated on GPU time generously provided by
-**[CloudRift](https://cloudrift.ai)**, and so were the measurements in this README. Thank you.
+**[CloudRift](https://cloudrift.ai)**. Thank you.
 
 </div>
 
@@ -265,9 +276,9 @@ The engine is free; the models behind it are trained on rented GPUs. If it is us
 
 - **Code** (the Rust crates, WGSL shaders, bindings and examples in this repository): Apache License 2.0, see
   [`LICENSE`](LICENSE). Free to use, modify and ship, commercially too.
-- **Model weights** (`models/flyhighfg.bin` with its manifest and graph): dual licensed. Creative Commons
-  Attribution-NonCommercial 4.0 for noncommercial use at no cost, and a commercial licence by agreement with the
-  maintainers for products that ship or run the weights commercially. See
+- **Model weights** (the `flyhighfg.bin` of each model in `models/` with its manifest and graph): dual licensed.
+  Creative Commons Attribution-NonCommercial 4.0 for noncommercial use at no cost, and a commercial licence by
+  agreement with the maintainers for products that ship or run the weights commercially. See
   [`models/WEIGHTS_LICENSE.md`](models/WEIGHTS_LICENSE.md). A model you train yourself is yours.
 - [`NOTICE`](NOTICE) has the attribution text, the third-party dependency licences and the licences of the DirectX
   Shader Compiler binaries in the Windows archive.

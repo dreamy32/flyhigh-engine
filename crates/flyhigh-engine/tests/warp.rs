@@ -88,6 +88,17 @@ fn share_on(log: &[(f64, bool, f64)], a: f64, b: f64) -> f64 {
 }
 
 #[test]
+fn a_mouse_sample_that_is_not_a_number_is_dropped() {
+    let mut c = InputCalibrator::new(CalibOptions::default());
+    c.mouse(0.0, 1.0, 0.0);
+    c.mouse(1.0, f64::NAN, 0.0);
+    c.mouse(f64::NAN, 1.0, 0.0);
+    c.mouse(2.0, 1.0, 0.0);
+    assert_eq!(c.counts_between(-5.0, 5.0), (2.0, 0.0));
+    assert_eq!(c.counts_between(f64::NAN, 5.0), (2.0, 0.0));
+}
+
+#[test]
 fn the_calibrator_finds_the_lag_and_the_gain_of_a_mouse_turned_camera() {
     let (c, log) = run(12.0, (1e9, 1e9), |_| true);
     let r = c.report();
@@ -655,4 +666,93 @@ fn the_stream_learns_the_mouse_and_shows_a_late_frame_where_the_camera_is_now() 
     s.set_mouse_captured(false);
     let (slot, t) = last.unwrap();
     assert!(!s.warp(&e.gpu, Shown::Input(slot), 0, t + 10.0).unwrap());
+}
+
+#[test]
+#[ignore]
+fn a_generated_frame_takes_the_camera_the_mouse_had_at_its_moment() {
+    use flyhigh_engine::gen_tex::TexOptions;
+    use flyhigh_engine::stream::{Stream, StreamOptions};
+    let Some(e) = engine() else { return };
+    let (counts, _) = play(10.0, (1e9, 1e9));
+    let mut cam = vec![0.0; counts.len() + 1];
+    for i in 0..counts.len() {
+        cam[i + 1] = cam[i] + counts[i] * GAIN;
+    }
+    let shown = |t: f64| cam[(t - LAG).max(0.0) as usize];
+    let centre = |out: &[u8], want: &[u8]| {
+        let (cx, cy) = (W / 2, H / 2);
+        let mut d = 0.0;
+        let mut n = 0.0;
+        for y in cy - 80..cy + 40 {
+            for x in cx - 120..cx + 80 {
+                for c in 0..3 {
+                    let o = ((y * W + x) * 4) as usize + c;
+                    d += (out[o] as f64 - want[o] as f64).abs();
+                    n += 1.0;
+                }
+            }
+        }
+        d / n
+    };
+    // sources at 30 fps: between two of them a turn has room to speed up or slow down
+    let step = 1000.0 / 30.0;
+    let mut results = Vec::new();
+    for middles in [false, true] {
+        // the middles are part of the fast render
+        let tex = TexOptions { fast_render: true, linear_t: true, ..TexOptions::new(W, H) };
+        let mut s = Stream::new(&e.gpu, &e.blob, &e.ops, tex, &StreamOptions::default(), None).unwrap();
+        s.set_warp_options(&e.gpu, WarpOptions { middles, ..WarpOptions::default() }).unwrap();
+        let (mut next_frame, mut prev) = (0.0, None::<f64>);
+        let mut errs = Vec::new();
+        for (i, &k) in counts.iter().enumerate() {
+            let t = i as f64;
+            s.mouse(&e.gpu, t, k, 0.0);
+            if t < next_frame {
+                continue;
+            }
+            next_frame += step;
+            let slot = s.next_input(|_| false).unwrap();
+            e.gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: s.input_texture(slot),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &frame((shown(t), 0.0)),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: Some(H) },
+                wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            );
+            s.push(&e.gpu, slot, t).unwrap();
+            let Some(ta) = prev.replace(t) else { continue };
+            let blend = 0.5 * (shown(ta) + shown(t));
+            let truth = shown(0.5 * (ta + t));
+            if t < 3500.0 || (truth - blend).abs() < 2.0 {
+                continue;
+            }
+            s.generate(&e.gpu, 0.5, 0).unwrap();
+            e.gpu.wait();
+            let out = read(&e, s.output_texture(0));
+            errs.push((centre(&out, &frame((truth, 0.0))), centre(&out, &frame((blend, 0.0))), truth - blend));
+        }
+        let r = s.report().camera_warp.expect("started by the mouse");
+        assert!(r.on, "{r:?}");
+        results.push(errs);
+    }
+    let mean = |v: &[(f64, f64, f64)], j: usize| {
+        v.iter().map(|e| if j == 0 { e.0 } else { e.1 }).sum::<f64>() / v.len() as f64
+    };
+    let (off, on) = (&results[0], &results[1]);
+    eprintln!(
+        "{} middles with the truth over 2 px from the blend: off {:.2} from the truth ({:.2} from the blend), on {:.2} \
+         ({:.2})",
+        on.len(),
+        mean(off, 0),
+        mean(off, 1),
+        mean(on, 0),
+        mean(on, 1)
+    );
+    assert!(on.len() >= 5, "enough uneven turns were checked");
+    assert!(mean(on, 0) < 0.5 * mean(off, 0), "the turned middles stand where the camera was");
 }

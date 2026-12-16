@@ -53,7 +53,9 @@ pub use options::{
 pub use engine::{DeviceInfo, Engine, EngineReport, KernelClass};
 pub use gpu::dxc::ShaderCompiler;
 pub use model::{Model, ModelInfo};
-pub use session::{Internal, PreciseMotion, RenderSampling, Session, SessionOptions, SessionReport, StaticProtection};
+pub use session::{
+    Blend, Contrail, Internal, PreciseMotion, RenderSampling, Session, SessionOptions, SessionReport, StaticProtection,
+};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod api;

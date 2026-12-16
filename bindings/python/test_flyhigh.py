@@ -1,5 +1,5 @@
-"""The Python binding against the built C library: an in-between through the Session and the Stream, and a Pacer
-driven by synthetic ticks. Run from the repository root after `cargo build --release -p flyhigh-capi`:
+"""The Python binding against the built C library: an in-between through the Session, the Stream and the Generator,
+and a Pacer driven by synthetic ticks. Run from the repository root after `cargo build --release -p flyhigh-capi`:
 
     FLYHIGH_LIB=target/release/flyhigh.dll python bindings/python/test_flyhigh.py
 """
@@ -61,6 +61,15 @@ def main():
                 print("expected error:", e)
             else:
                 raise AssertionError("a bad slot must raise")
+        options = dict(internal=(W // 2, H // 2), fast_render=True, linear_t=True, blend="fh_v1", pin=True,
+                       contrail="off")
+        with flyhigh.Session(engine, model, W, H, **options) as s:
+            a, b, out = s.add_input(), s.add_input(), s.add_output()
+            s.write(a, frame(0.0))
+            s.write(b, frame(8.0))
+            s.pair(a, b)
+            s.mid(0.5, out)
+            check_inbetween(s.read(out), "session, the games options")
         with flyhigh.Stream(engine, model, W, H) as st:
             s0 = st.next_input()
             st.write(s0, frame(0.0))
@@ -90,6 +99,22 @@ def main():
             else:
                 raise AssertionError("a view of 200 degrees must raise")
             print("stream:", st.report()["counters"])
+        with flyhigh.Model(os.path.join(MODELS, "flyhighfg2s")) as light:
+            with flyhigh.Generator(engine, light, W, H, fast_render=True, blend="soft", contrail="off") as g:
+                assert g.warmup() == 1
+                first = g.push(frame(0.0))
+                assert [(p, real) for _, p, real in first] == [(0.0, True)], [(p, real) for _, p, real in first]
+                out = g.push(frame(8.0))
+                assert [(p, real) for _, p, real in out] == [(0.5, False), (0.0, True)], [(p, r) for _, p, r in out]
+                check_inbetween(out[0][0], "generator")
+                out = g.push_at(frame(16.0), [0.25, 0.75])
+                assert [p for _, p, _ in out] == [0.25, 0.75, 0.0], [p for _, p, _ in out]
+            try:
+                flyhigh.Generator(engine, light, W, H, mode="video").push_at(frame(0.0), [0.5])
+            except flyhigh.FlyHighError as e:
+                print("expected error:", e)
+            else:
+                raise AssertionError("push_at in video mode must raise")
         print("engine report:", engine.report())
     # the Pacer without a GPU: 120 Hz ticks, a 24 fps source, every request generated at once
     with flyhigh.Pacer("auto", min_present_interval_ms=0) as pacer:

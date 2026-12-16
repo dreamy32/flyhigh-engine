@@ -17,6 +17,7 @@ fn options_default_matches_rust() {
         (1920, 1080, 0, 856, 480, 0, DEFAULT_REPAIR, 0, 0)
     );
     assert_eq!((c.keep_static, c.fast_render, c.linear_t), (1, 0, 0));
+    assert_eq!((c.blend, c.skip_pin, c.contrail), (0, 0, 0), "FH_V1, FH_Pin and FH_Contrail on");
     let s = fh_options_default(640, 480);
     assert_eq!((s.internal_w, s.internal_h), (0, 0)); // 0, 0 = the frame size
 }

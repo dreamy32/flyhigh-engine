@@ -39,6 +39,16 @@ fn on_static(gx: f32, gy: f32) -> bool {\n\
         .replace(out_old, out_new)
 }
 
+// pack_maps.wgsl with the coherent pick in the residual layer's free fourth channel
+fn pack_maps_pick_src() -> String {
+    let src = include_str!("../../../../shaders/pack_maps.wgsl");
+    let anchor = "@group(0) @binding(4) var<uniform> p: P;\n";
+    let old = "f32(R_t[o + 2u * plane]), 0.0));";
+    assert!(src.contains(anchor) && src.contains(old), "pack_maps.wgsl changed: update pack_maps_pick_src");
+    src.replace(anchor, &format!("{anchor}@group(0) @binding(5) var<storage, read> pick: array<f16>;\n"))
+        .replace(old, "f32(R_t[o + 2u * plane]), f32(pick[o])));")
+}
+
 // near_apply.wgsl under static protection: a pixel it holds, or the nearer source's sample of one, stays as rendered
 pub(crate) fn near_apply_static_src() -> String {
     let src = include_str!("../../../../shaders/near_apply.wgsl");
@@ -139,11 +149,14 @@ const KERNELS: &[&str] = &[
     "blendmix",
     "keep_static",
     "render_tex",
+    "pin_stats",
+    "photo_stats",
     "pack_maps",
     "tex_down",
     "tex_down_sep",
     "tex_down_v",
     "tex_down_h",
+    "gmatch",
     "keep_static_age_tex",
     "age_tiles",
     "keep_static_age",
@@ -182,6 +195,14 @@ const KERNELS: &[&str] = &[
     "tconvn8",
     "tconvm32",
     "render_static",
+    "pick_rows",
+    "pick_cols",
+    "pack_maps_pick",
+    "contrail_save",
+    "contrail_k",
+    "contrail_tau",
+    "contrail_feats",
+    "contrail_gate",
     "tex_out_bgra",
     "warp_cells",
     "warp_shift",
@@ -234,6 +255,8 @@ pub(crate) fn kernel_source(name: &str) -> Option<(String, &'static str)> {
         "blendmix" => plain(include_str!("../../../../shaders/blendmix.wgsl"), "main"),
         "keep_static" => plain(include_str!("../../../../shaders/keep_static.wgsl"), "apply"),
         "render_tex" => plain(include_str!("../../../../shaders/render_tex.wgsl"), "main"),
+        "pin_stats" => plain(include_str!("../../../../shaders/pin_stats.wgsl"), "main"),
+        "photo_stats" => plain(include_str!("../../../../shaders/photo_stats.wgsl"), "main"),
         "pack_maps" => plain(include_str!("../../../../shaders/pack_maps.wgsl"), "main"),
         "tex_down" => plain(include_str!("../../../../shaders/tex_down.wgsl"), "main"),
         "tex_down_sep" => plain(include_str!("../../../../shaders/tex_down_sep.wgsl"), "main"),
@@ -272,6 +295,7 @@ pub(crate) fn kernel_source(name: &str) -> Option<(String, &'static str)> {
         "skreduce" => plain(include_str!("../../../../shaders/splitk_reduce.wgsl"), "main"),
         "wino4_in" => plain(include_str!("../../../../shaders/wino4_in.wgsl"), "main"),
         "static_mask_bits" => plain(include_str!("../../../../shaders/static_mask_bits.wgsl"), "main"),
+        "gmatch" => plain(include_str!("../../../../shaders/gmatch.wgsl"), "main"),
         "wino4_out" => plain(include_str!("../../../../shaders/wino4_out.wgsl"), "main"),
         "wino_gemm" => plain(WINO_GEMM, "main"),
         "wino_gemm64" => {
@@ -303,6 +327,14 @@ pub(crate) fn kernel_source(name: &str) -> Option<(String, &'static str)> {
             Some((TILED.replace(anchor, &format!("const TX: u32 = {tx}u; const TY: u32 = {ty}u;")), "main"))
         }
         "render_static" => Some((render_static_src(), "main")),
+        "pack_maps_pick" => Some((pack_maps_pick_src(), "main")),
+        "contrail_save" => plain(include_str!("../../../../shaders/contrail.wgsl"), "save"),
+        "contrail_tau" => plain(include_str!("../../../../shaders/contrail.wgsl"), "tau"),
+        "contrail_k" => plain(include_str!("../../../../shaders/contrail_k.wgsl"), "main"),
+        "contrail_feats" => plain(include_str!("../../../../shaders/contrail_feats.wgsl"), "main"),
+        "contrail_gate" => plain(include_str!("../../../../shaders/contrail_gate.wgsl"), "main"),
+        "pick_rows" => plain(include_str!("../../../../shaders/pick.wgsl"), "rows"),
+        "pick_cols" => plain(include_str!("../../../../shaders/pick.wgsl"), "cols"),
         "near_apply_static" => Some((near_apply_static_src(), "main")),
         "tex_out_bgra" => Some((
             include_str!("../../../../shaders/tex_out.wgsl")

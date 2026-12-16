@@ -243,8 +243,26 @@ pub struct RenderParams {
     /// static protection: pixels whose age reaches this are overlays, not world (0 = off)
     pub min_age: u32,
     /// mode word (render.wgsl): bit 0 decisive blend, bit 1 still test, bit 2 nearest-source regions, bit 3 the age
-    /// plane's tile map is bound
+    /// plane's tile map is bound, bit 4 the fourth visibility class (in place, FlyHighFG2)
     pub decisive: u32,
+    /// the phase, for the in-place class
+    pub t: f32,
+    pub _a: u32,
+    pub _b: u32,
+    pub _c: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct GmatchParams {
+    pub c: u32,
+    pub h: u32,
+    pub w: u32,
+    pub _a: u32,
+    /// the similarity scale, exp of the model's learned log scale
+    pub s: f32,
+    pub _b: u32,
+    pub _c: u32,
+    pub _d: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

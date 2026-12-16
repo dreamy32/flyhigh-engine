@@ -475,7 +475,8 @@ fn fast_render_matches_the_exact_render_on_a_pan() {
     let e = engine();
     let gpu = &e.gpu;
     let build = |fast: bool| {
-        let mut o = TexOptions::new(W, H);
+        // the same blend in both: FH_V1 and FH_Pin are the fast render's
+        let mut o = TexOptions { blend: crate::Blend::Soft, pin: false, ..TexOptions::new(W, H) };
         o.fast_render = fast;
         o.linear_t = fast;
         o.iw = 128;
@@ -528,7 +529,7 @@ fn fast_render_with_precise_motion_matches_the_exact_render() {
     let e = engine();
     let gpu = &e.gpu;
     let build = |fast: bool, precise: bool| {
-        let mut o = TexOptions::new(w, h);
+        let mut o = TexOptions { blend: crate::Blend::Soft, pin: false, ..TexOptions::new(w, h) };
         o.fast_render = fast;
         o.linear_t = fast;
         o.precise = precise;
@@ -633,4 +634,76 @@ fn the_fused_fine_input_gives_the_frames_of_the_steps_it_replaces() {
             "{w}x{h} precise {precise}: the fused input changes the frames ({worst:.1} dB)"
         );
     }
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn timing_a_pair_again_keeps_its_bend() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/flyhighfg2s");
+    let e = Engine::load_with(&dir, &crate::EngineOptions::from_env()).expect("FlyHighFG2s and native GPU");
+    let gpu = &e.gpu;
+    let mut o = TexOptions { contrail: crate::Contrail::On, ..TexOptions::new(W, H) };
+    o.fast_render = true;
+    o.linear_t = true;
+    o.iw = 128;
+    o.ih = 96;
+    let mut g = GenTex::new(gpu, &e.blob, &e.ops, o, None).unwrap();
+    for _ in 0..3 {
+        g.add_input(gpu);
+    }
+    g.add_output(gpu);
+    // a start from still, which FH_Contrail bends
+    for (slot, pan) in [(0, 0), (1, 0), (2, 16)] {
+        write(gpu, &g, slot, &pan_picture(W, H, pan));
+        g.push_slot(gpu, slot).unwrap();
+    }
+    assert!(g.generate(gpu, 0.5, 0).unwrap());
+    let before = pixels(gpu, &g.outs[0].0);
+    gpu.replay(&g.last_source_frame_steps(gpu, 0).expect("two frames pushed"));
+    assert!(g.generate(gpu, 0.5, 0).unwrap());
+    let after = pixels(gpu, &g.outs[0].0);
+    let mae = before.iter().zip(&after).map(|(p, q)| f64::from(p.abs_diff(*q))).sum::<f64>() / before.len() as f64;
+    assert!(mae < 0.05, "the frame after the timing run differs by {mae:.3}");
+}
+
+/// `GenTex` on FlyHighFG2 after a start from still to a 16 px move, which the learned bend holds back.
+fn after_a_start(e: &Engine, contrail: crate::Contrail) -> GenTex {
+    let gpu = &e.gpu;
+    let mut o = TexOptions { contrail, ..TexOptions::new(W, H) };
+    o.fast_render = true;
+    o.linear_t = true;
+    o.iw = 128;
+    o.ih = 96;
+    let mut g = GenTex::new(gpu, &e.blob, &e.ops, o, None).unwrap();
+    for _ in 0..3 {
+        g.add_input(gpu);
+    }
+    g.add_output(gpu);
+    for (slot, pan) in [(0, 0), (1, 0), (2, 16)] {
+        write(gpu, &g, slot, &pan_picture(W, H, pan));
+        g.push_slot(gpu, slot).unwrap();
+    }
+    g
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn the_mouse_gate_drops_the_bend_on_a_large_move() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/flyhighfg2");
+    let e = Engine::load_with(&dir, &crate::EngineOptions::from_env()).expect("FlyHighFG2 and native GPU");
+    let gpu = &e.gpu;
+    let middle = |contrail, gate: bool| {
+        let mut g = after_a_start(&e, contrail);
+        g.set_contrail_gate(gpu, gate);
+        assert!(g.generate(gpu, 0.5, 0).unwrap());
+        pixels(gpu, &g.outs[0].0)
+    };
+    let mae =
+        |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(p, q)| f64::from(p.abs_diff(*q))).sum::<f64>() / a.len() as f64;
+    let off = middle(crate::Contrail::Off, false);
+    let bent = mae(&middle(crate::Contrail::Mouse, false), &off);
+    let gated = mae(&middle(crate::Contrail::Mouse, true), &off);
+    eprintln!("to the straight middle: gate off {bent:.3}, gate on {gated:.3}");
+    assert!(bent > 1.0, "the bend shows while the gate is off: {bent:.3}");
+    assert!(gated < 0.25 * bent, "16 px of a 192-line frame is past the gate: {gated:.3} of {bent:.3}");
 }

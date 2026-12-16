@@ -95,6 +95,10 @@ impl InputCalibrator {
 
     /// Mouse counts at host time `t` (relative input, as the game receives it).
     pub fn mouse(&mut self, t: f64, dx: f64, dy: f64) {
+        // one NaN would stay in every count summed after it
+        if !(t.is_finite() && dx.is_finite() && dy.is_finite()) {
+            return;
+        }
         let (x, y) = self.mouse.back().map_or((0.0, 0.0), |m| (m.1, m.2));
         if self.mouse.is_empty() {
             self.mouse.push_back((t - 1.0, 0.0, 0.0));
@@ -123,7 +127,7 @@ impl InputCalibrator {
 
     fn cumulative(&self, t: f64) -> (f64, f64) {
         let m = &self.mouse;
-        if m.is_empty() || t <= m[0].0 {
+        if m.is_empty() || t <= m[0].0 || t.is_nan() {
             return m.front().map_or((0.0, 0.0), |e| (e.1, e.2));
         }
         if t >= m[m.len() - 1].0 {
@@ -175,19 +179,24 @@ impl InputCalibrator {
         if pairs.len() < 30 {
             return;
         }
-        let mut best: Option<(f64, f64, f64)> = None; // (r, lag, gain_x)
+        // the lag by correlation over all pairs: a robust fit drops what a wrong lag misses, so it cannot rank lags
+        let y: Vec<f64> = winsorized(&pairs.iter().map(|p| p.sx).collect::<Vec<_>>());
+        let mut best: Option<(f64, f64)> = None; // (|r|, lag)
         let mut lag = 0.0;
         while lag <= self.opts.max_lag_ms {
             let x: Vec<f64> = pairs.iter().map(|p| self.counts_between(p.t0 - lag, p.t1 - lag).0).collect();
-            let y: Vec<f64> = pairs.iter().map(|p| p.sx).collect();
-            if let Some((r, g)) = robust_fit(&x, &y) {
-                if best.is_none_or(|b| r > b.0) {
-                    best = Some((r, lag, g));
+            if let Some(r) = correlation(&x, &y) {
+                if best.is_none_or(|b| r.abs() > b.0) {
+                    best = Some((r.abs(), lag));
                 }
             }
-            lag += self.opts.lag_step_ms;
+            // a step of zero would never end the search
+            lag += self.opts.lag_step_ms.max(0.1);
         }
-        let Some((r, lag, gx)) = best else { return };
+        let Some((_, lag)) = best else { return };
+        let x: Vec<f64> = pairs.iter().map(|p| self.counts_between(p.t0 - lag, p.t1 - lag).0).collect();
+        let y: Vec<f64> = pairs.iter().map(|p| p.sx).collect();
+        let Some((r, gx)) = robust_fit(&x, &y) else { return };
         self.state.r = r;
         self.state.lag_ms = lag;
         self.state.gain_x = gx;
@@ -213,11 +222,62 @@ impl InputCalibrator {
             return None;
         }
         let (cx, cy) = self.counts_between(t_frame - self.state.lag_ms, now);
+        Some(self.through_gain(cx, cy))
+    }
+
+    /// The shift that moves an in-between at phase `t` of the source frames that arrived at `ta` and `tb` from the
+    /// blend of their cameras to the camera of its own moment: the counts up to that moment less the blend of the
+    /// sources' counts, through the gain. A turn that sped up or slowed down between the sources is where the two
+    /// differ. None while the warp is off.
+    pub fn middle_shift(&self, ta: f64, tb: f64, t: f64) -> Option<(f64, f64)> {
+        self.middle(ta, tb, t).map(|m| m.0)
+    }
+
+    /// `middle_shift` and the camera's own image motion from the first source to the second.
+    pub fn middle(&self, ta: f64, tb: f64, t: f64) -> Option<((f64, f64), (f64, f64))> {
+        if !self.state.on || !self.state.captured {
+            return None;
+        }
+        let lag = self.state.lag_ms;
+        let (ax, ay) = self.counts_between(ta - lag, ta + t * (tb - ta) - lag);
+        let (bx, by) = self.counts_between(ta - lag, tb - lag);
+        Some((self.through_gain(ax - t * bx, ay - t * by), self.through_gain(bx, by)))
+    }
+
+    fn through_gain(&self, cx: f64, cy: f64) -> (f64, f64) {
         let (sx, sy) = (self.state.gain_x * cx, self.state.gain_y * cy);
         let m = (sx * sx + sy * sy).sqrt();
         let k = if m > self.opts.max_shift_px { self.opts.max_shift_px / m } else { 1.0 };
-        Some((sx * k, sy * k))
+        (sx * k, sy * k)
     }
+}
+
+/// Pearson's r of `y` on `x`, None when either is constant or the counts are too few to tell a lag.
+fn correlation(x: &[f64], y: &[f64]) -> Option<f64> {
+    if x.iter().map(|v| v.abs()).sum::<f64>() < 50.0 {
+        return None;
+    }
+    let n = x.len() as f64;
+    let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
+    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+    for (a, b) in x.iter().zip(y) {
+        sxy += (a - mx) * (b - my);
+        sxx += (a - mx) * (a - mx);
+        syy += (b - my) * (b - my);
+    }
+    (sxx > 1e-9 && syy > 1e-9).then(|| sxy / (sxx * syy).sqrt())
+}
+
+/// `v` clamped to its median +- five median deviations: a cut or a glitch measured as a huge shift would otherwise
+/// decide the correlation alone.
+fn winsorized(v: &[f64]) -> Vec<f64> {
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = s[s.len() / 2];
+    let mut d: Vec<f64> = v.iter().map(|x| (x - med).abs()).collect();
+    d.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let k = 5.0 * d[d.len() / 2] + 0.5;
+    v.iter().map(|x| x.clamp(med - k, med + k)).collect()
 }
 
 /// Slope through the origin and |r| of `y` on `x`, refitted without residuals over three times the median.

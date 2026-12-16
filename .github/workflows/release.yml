@@ -39,6 +39,8 @@ jobs:
           cp bindings/python/flyhigh.py "$d/bindings/python/"
           cp bindings/cpp/flyhigh.hpp "$d/bindings/cpp/"
           cp models/graph.json models/flyhighfg.json models/flyhighfg.bin models/models.json models/WEIGHTS_LICENSE.md "$d/models/"
+          mkdir -p "$d/models/flyhighfg2" && cp models/flyhighfg2/graph.json models/flyhighfg2/flyhighfg.json models/flyhighfg2/flyhighfg.bin "$d/models/flyhighfg2/"
+          mkdir -p "$d/models/flyhighfg2s" && cp models/flyhighfg2s/graph.json models/flyhighfg2s/flyhighfg.json models/flyhighfg2s/flyhighfg.bin "$d/models/flyhighfg2s/"
           cp LICENSE NOTICE README.md "$d/"
           cp docs/api-c.md "$d/API.md"
           if [ "${{ runner.os }}" = "Windows" ]; then
@@ -75,6 +77,8 @@ jobs:
           mkdir -p "$d/pkg" "$d/models" "$d/example"
           cp examples/web/pkg/flyhigh_web.js examples/web/pkg/flyhigh_web_bg.wasm examples/web/pkg/flyhigh_web.d.ts examples/web/pkg/adapters.js "$d/pkg/"
           cp models/graph.json models/flyhighfg.json models/flyhighfg.bin models/models.json models/WEIGHTS_LICENSE.md "$d/models/"
+          mkdir -p "$d/models/flyhighfg2" && cp models/flyhighfg2/graph.json models/flyhighfg2/flyhighfg.json models/flyhighfg2/flyhighfg.bin "$d/models/flyhighfg2/"
+          mkdir -p "$d/models/flyhighfg2s" && cp models/flyhighfg2s/graph.json models/flyhighfg2s/flyhighfg.json models/flyhighfg2s/flyhighfg.bin "$d/models/flyhighfg2s/"
           cp examples/web/parity.html examples/web/main.js examples/web/README.md "$d/example/"
           cp docs/api-js.md "$d/API.md"
           cp LICENSE NOTICE README.md "$d/"

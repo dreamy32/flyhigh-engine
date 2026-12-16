@@ -31,7 +31,7 @@ pub struct Model {
     info: ModelInfo,
 }
 
-const FORMAT_VERSIONS: std::ops::RangeInclusive<u32> = 1..=1;
+const FORMAT_VERSIONS: std::ops::RangeInclusive<u32> = 1..=2;
 
 impl Model {
     /// A directory with `graph.json`, `flyhighfg.json` and `flyhighfg.bin`.
@@ -58,7 +58,11 @@ impl Model {
     pub fn from_shared(blob: Rc<Blob>, ops: Rc<Vec<Value>>) -> Result<Model> {
         anyhow::ensure!(!ops.is_empty(), "graph.json: no ops");
         let meta = &blob.man["meta"];
-        let format_version = meta["format_version"].as_u64().unwrap_or(1) as u32;
+        let format_version = match &meta["format_version"] {
+            Value::Null => 1,
+            v => v.as_u64().context("manifest: meta.format_version is not an unsigned integer")?.min(u32::MAX as u64)
+                as u32,
+        };
         anyhow::ensure!(
             FORMAT_VERSIONS.contains(&format_version),
             "model format_version {format_version} not supported, this engine reads {}..={}",
@@ -70,6 +74,14 @@ impl Model {
             check_tensor(name, t, blob.bytes.len())?;
         }
         graph::validate(&ops, tensors)?;
+        let four = ops.iter().any(|op| op["op"] == "render_pix" && op["classes"].as_u64() == Some(4));
+        anyhow::ensure!(
+            four == blob.vis4,
+            "graph.json: render_pix reads {} visibility classes, the manifest's meta.vis_classes gives {}",
+            if four { 4 } else { 3 },
+            if blob.vis4 { 4 } else { 3 }
+        );
+        graph::check_channels(&ops, tensors, format_version)?;
         let info = ModelInfo {
             name: meta["model"].as_str().unwrap_or("?").to_string(),
             train_step: meta["train_step"].as_i64().unwrap_or(-1),

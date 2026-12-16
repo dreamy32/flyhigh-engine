@@ -246,6 +246,50 @@ fn precise_auto_keeps_precise_motion_within_its_budget_only() {
 
 #[test]
 #[ignore = "requires a GPU"]
+fn precise_auto_tries_the_frames_own_size_within_half_the_budget() {
+    use flyhigh_engine::{Model, PreciseMotion, SessionOptions};
+    let e = engine().expect("a GPU is required for this test");
+    let core = flyhigh_engine::Engine::from_shared(e.gpu.clone());
+    let model =
+        Model::from_dir(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("models")).unwrap();
+    // above 800 lines: precise motion's own rung is below the frame
+    let (w, h) = (1280, 864);
+    let open = || {
+        let session = SessionOptions {
+            fast_render: true,
+            linear_t: true,
+            precise_motion: PreciseMotion::Auto,
+            precise_budget_ms: 4.0,
+            ..SessionOptions::new(w, h)
+        };
+        Stream::open(&core, &model, &session, &StreamOptions { inputs: 0, outputs: 0, ..Default::default() }).unwrap()
+    };
+    let stage = |s: &Stream| {
+        let r = s.report();
+        (r.precise_motion, r.precise_iterations, r.internal_width, r.internal_height)
+    };
+    let mut s = open();
+    assert_eq!(stage(&s), (true, 3, 1280, 864), "the frame's own size first");
+    assert_eq!(s.probe_budget_ms(), 2.0, "held to half the budget");
+    assert!(s.precise_probe(&e.gpu).unwrap().is_some());
+    s.precise_settle(&e.gpu, 3.0).unwrap();
+    assert_eq!(stage(&s), (true, 3, 1184, 800), "within the budget but not half of it: the 800-line rung");
+    assert_eq!(s.probe_budget_ms(), 4.0, "with the whole budget");
+    assert!(s.precise_probe(&e.gpu).unwrap().is_some());
+    s.precise_settle(&e.gpu, 3.0).unwrap();
+    assert_eq!(stage(&s), (true, 3, 1184, 800), "which stays");
+    let mut s = open();
+    assert!(s.precise_probe(&e.gpu).unwrap().is_some());
+    s.precise_settle(&e.gpu, 1.5).unwrap();
+    assert_eq!(stage(&s), (true, 3, 1280, 864), "a GPU with room keeps the frame's own size");
+    let (a, b, out) = (s.add_input(&e.gpu), s.add_input(&e.gpu), s.add_output(&e.gpu));
+    s.push(&e.gpu, a, 0.0).unwrap();
+    s.push(&e.gpu, b, 16.7).unwrap();
+    assert!(s.generate(&e.gpu, 0.5, out).is_ok(), "and generates");
+}
+
+#[test]
+#[ignore = "requires a GPU"]
 fn k_auto_halves_static_protection_below_one_pass() {
     use flyhigh_engine::{Internal, Model, PreciseMotion, SessionOptions};
     let e = engine().expect("a GPU is required for this test");
@@ -878,4 +922,35 @@ fn frames_do_not_depend_on_the_pairs_left_out() {
             assert!(a == b, "generated frame {i} differs (fast={fast}, small={small})");
         }
     }
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn the_report_says_which_render_decisions_are_in_effect() {
+    use flyhigh_engine::{Blend, Internal, Model, PreciseMotion, SessionOptions};
+    let e = engine().expect("a GPU is required for this test");
+    let core = flyhigh_engine::Engine::from_shared(e.gpu.clone());
+    let models = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("models");
+    let fast = SessionOptions {
+        internal: Internal::Size(352, 80),
+        fast_render: true,
+        linear_t: true,
+        precise_motion: PreciseMotion::Off,
+        ..SessionOptions::new(704, 160)
+    };
+    let open = |dir: &str, session: &SessionOptions, mode: Mode| {
+        let model = Model::from_dir(&models.join(dir)).unwrap();
+        let opts = StreamOptions { mode, inputs: 0, outputs: 0, ..Default::default() };
+        let r = Stream::open(&core, &model, session, &opts).unwrap().report();
+        (r.blend, r.pin, r.contrail, r.k)
+    };
+    assert_eq!(open("flyhighfg2", &fast, Mode::Realtime), (Blend::FhV1, true, true, 1));
+    assert_eq!(open("", &fast, Mode::Realtime), (Blend::FhV1, true, false, 2), "FlyHighFG has no plane of phases");
+    assert_eq!(open("flyhighfg2", &fast, Mode::Video), (Blend::Soft, false, false, 1), "video mode keeps soft");
+    let exact = SessionOptions { fast_render: false, linear_t: false, internal: Internal::Frame, ..fast.clone() };
+    let (blend, pin, ..) = open("flyhighfg2", &exact, Mode::Realtime);
+    assert_eq!((blend, pin), (Blend::Soft, false), "FH_V1 and FH_Pin need the fast render");
+    let model = Model::from_dir(&models.join("flyhighfg2")).unwrap();
+    let session = flyhigh_engine::Session::new(&core, &model, &fast).unwrap().report();
+    assert!(!session.contrail, "a Core session cannot tell which pair came before");
 }

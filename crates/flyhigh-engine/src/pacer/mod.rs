@@ -53,7 +53,7 @@ pub struct SourceFrame {
     pub pts_ms: f64,
     #[serde(default)]
     pub kind: IntervalKind,
-    /// The pair's motion statistic (mean absolute difference, 0..255) for the motion-adaptive factor.
+    /// The pair's mean cell difference in 0..765 units (`Classification::motion`), for the motion-adaptive factor.
     #[serde(default)]
     pub motion: Option<f64>,
     /// Frames the host knows it missed before this one (a coalesced callback): no interpolation across the gap.
@@ -134,7 +134,7 @@ pub struct PacerOptions {
     pub fill_display: bool,
     /// Fraction of the presentation rate Auto's factors, a capped Auto and a host with a present limit may use; the
     /// rest absorbs hitches. A display's own rate and its whole fractions are used exactly (every tick one frame).
-    #[option(values = "0.9 to 1")]
+    #[option(values = "above 0, up to 1")]
     pub display_headroom: f64,
     /// Fraction of the source interval the GPU may spend per interval; the factor is capped so the measured costs fit.
     /// Auto, a fixed factor and the exact modes all keep to it (Auto to 0.85 / 0.9 of it), so a host that shares the

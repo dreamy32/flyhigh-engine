@@ -6,19 +6,21 @@ dist/
 # the browser module is built by tools/build_web.sh (CI publishes it as an artifact)
 examples/web/pkg/
 
-# model weight blobs: the shipped model is the one exception; alternate checkpoints (models_v5/ ...) are local
+# model weight blobs: only the shipped models are tracked
 *.bin
 !models/flyhighfg.bin
+!models/flyhighfg2/flyhighfg.bin
+!models/flyhighfg2s/flyhighfg.bin
 models_v*/
 
-# PyTorch fixture dumps (parity goldens, kernel cases) and media: produced by the research repo, not in git
+# PyTorch fixture dumps (parity goldens, kernel cases) and media: not in git
 fixtures/
 *.mp4
 *.webm
 web/fixtures/
 web/compare/
 
-# internal benchmark / comparison harness (lives in the private research repo)
+# local benchmarks, not in git
 benchmarks/
 
 # node / tooling

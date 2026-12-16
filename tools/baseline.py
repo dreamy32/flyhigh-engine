@@ -114,7 +114,7 @@ def measure(quick, runs):
         out["quality_db"] = q
     else:
         print("  compare sets not present, quality skipped")
-    fixtures = ROOT / "fixtures" / "v6s"
+    fixtures = ROOT / "fixtures" / "flyhighfg"
     if fixtures.exists():
         m = re.search(r"render PSNR = ([\d.]+) dB", run([], {"FH_FIXTURES": str(fixtures)}))
         out["parity_db"] = float(m.group(1)) if m else None

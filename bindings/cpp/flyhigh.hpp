@@ -248,6 +248,23 @@ public:
     }
     void warmUp() { detail::check(fh_stream_warm_up(h_.get(), e_), "fh_stream_warm_up"); }
     void reset() { detail::check(fh_stream_reset(h_.get()), "fh_stream_reset"); }
+    static FhWarpOptions warpOptions() {
+        return detail::options<FhWarpOptions>(fh_warp_options_init, "fh_warp_options_init");
+    }
+    /// The camera warp's options, at any time.
+    void setWarpOptions(const FhWarpOptions& o) {
+        detail::check(fh_stream_set_warp_options(h_.get(), e_, &o), "fh_stream_set_warp_options");
+    }
+    /// Mouse counts at time t for the camera warp; t on the clock of push's pts.
+    void mouse(double t, double dx, double dy) { detail::check(fh_stream_mouse(h_.get(), e_, t, dx, dy), "fh_stream_mouse"); }
+    void setMouseCaptured(bool captured) {
+        detail::check(fh_stream_set_mouse_captured(h_.get(), captured ? 1u : 0u), "fh_stream_set_mouse_captured");
+    }
+    /// The frame about to be presented at `now` (input slot, or output slot with `output`) turned by the mouse motion
+    /// since, into output slot `out`. true: present `out`; false: the warp is off, present the frame as it is.
+    bool warp(uint32_t slot, uint32_t out, double now, bool output = false) {
+        return detail::check(fh_stream_warp(h_.get(), e_, output ? 1u : 0u, slot, out, now), "fh_stream_warp") == 1;
+    }
     /// A frame from the host's Vulkan device into input slot `slot`, after `wait` reaches `value`.
     void copyIn(uint32_t slot, const FhVkBuffer* b, uint32_t bytesPerRow, const FhVkSemaphore* wait = nullptr,
                 uint64_t value = 0) {
@@ -265,6 +282,53 @@ public:
 private:
     const FhEngine* e_;
     Handle<FhStream, fh_stream_destroy> h_;
+    uint32_t w_, hgt_;
+};
+
+/// The CPU convenience: source frames in, the frames to display out, in order, each as RGBA8 bytes. It uploads and
+/// reads back every frame; GPU hosts use the Stream.
+class Generator {
+public:
+    struct Frame {
+        std::vector<uint8_t> rgba;
+        float phase;
+        bool real;
+    };
+    static FhOptions options(uint32_t width, uint32_t height) {
+        return detail::options<FhOptions>(fh_options_init, "fh_options_init", width, height);
+    }
+    Generator(const Engine& e, const Model& m, const FhOptions& o)
+        : h_(fh_generator_create(e.get(), m.get(), &o)), w_(o.width), hgt_(o.height) {
+        if (!h_) throw detail::last("fh_generator_create");
+    }
+    FhGenerator* get() const { return h_.get(); }
+    /// Pushes until the first that queues frames: 1 in realtime (the source frame itself), 3 in video.
+    int warmup() const { return detail::check(fh_generator_warmup(h_.get()), "fh_generator_warmup"); }
+    /// One source frame; factor 2 = one in-between per source frame. The frames it queued, in display order.
+    std::vector<Frame> push(const std::vector<uint8_t>& rgba, uint32_t factor = 2) {
+        detail::check(fh_generator_push(h_.get(), rgba.data(), rgba.size(), factor), "fh_generator_push");
+        return popAll();
+    }
+    /// Realtime: one source frame and the in-betweens at the given phases in (0, 1), in that order.
+    std::vector<Frame> pushAt(const std::vector<uint8_t>& rgba, const std::vector<float>& phases) {
+        detail::check(fh_generator_push_at(h_.get(), rgba.data(), rgba.size(), phases.data(), phases.size()),
+                      "fh_generator_push_at");
+        return popAll();
+    }
+
+private:
+    std::vector<Frame> popAll() {
+        std::vector<Frame> frames;
+        for (;;) {
+            Frame f{std::vector<uint8_t>(static_cast<size_t>(w_) * hgt_ * 4), 0.0f, false};
+            int real = 0;
+            if (detail::check(fh_generator_pop(h_.get(), f.rgba.data(), f.rgba.size(), &f.phase, &real), "fh_generator_pop") == 0)
+                return frames;
+            f.real = real != 0;
+            frames.push_back(std::move(f));
+        }
+    }
+    Handle<FhGenerator, fh_generator_destroy> h_;
     uint32_t w_, hgt_;
 };
 

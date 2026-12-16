@@ -61,16 +61,17 @@ impl FhEngineOptions {
 
 /// Options for `fh_session_create`; start from `fh_session_options_init(&o, sizeof o, w, h)`. `internal_w/h` 0, 0 =
 /// automatic (the 480-line rung above 960 px, else the frame), the frame size = the frame; `k` 1..3, 0 = auto;
-/// `repair` 0..2;
-/// `render` 0 = the model's sampler, 1 bilinear, 2 bicubic; `keep_static` 1 = static protection with `static_frames`
-/// (default 8) and `static_tolerance` (default 4); `fast_render` 1 = render from the source textures; `linear_t` 1 =
-/// with fast_render, the t-dependent network once per pair; `keep_maps` 1 = keep the repair maps (the Stream's
-/// cadence); `tune` NULL or the autotune table text; `nearest_source` 1 = the nearer source frame where the warps
-/// disagree over a region (exact render only), `precise_motion` 1 = two-level motion above 960 px, 2 = auto: a
+/// `repair` 0..2; `render` 0 = the model's sampler, 1 bilinear, 2 bicubic; `keep_static` 1 = static protection with
+/// `static_frames` (default 8) and `static_tolerance` (default 4); `fast_render` 1 = render from the source textures;
+/// `linear_t` 1 = with fast_render, the t-dependent network once per pair; `keep_maps` 1 = keep the repair maps (the
+/// Stream's cadence); `tune` NULL or the autotune table text; `nearest_source` 1 = the nearer source frame where the
+/// warps disagree over a region (exact render only), `precise_motion` 1 = two-level motion above 960 px, 2 = auto: a
 /// stream keeps it when its pair fits `precise_budget_ms` (measured at `fh_stream_warm_up`; 0 = the default);
 /// `precise_iterations` 1..3 refinements of precise motion, where auto starts (0 = three); `skip_refine` 1 leaves the
 /// residual head of the t-dependent network out (0 runs it); `static_cell` 2 = static protection on 2 x 2 cells (fast
-/// render only, 0 or 1 = each pixel).
+/// render only, 0 or 1 = each pixel); `blend` 0 = FH_V1 (with fast_render, else soft), 1 decisive, 2 soft; `skip_pin`
+/// 1 = no FH_Pin (fast_render only); `contrail` (FH_Contrail) 0 = mouse (a learned bend fades out on large moves while
+/// the camera warp is on), 1 on, 2 off. A stream in video mode leaves the last three out.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FhSessionOptions {
@@ -96,7 +97,10 @@ pub struct FhSessionOptions {
     pub precise_iterations: u32,
     pub skip_refine: u32,
     pub static_cell: u32,
-    pub reserved: u32,
+    // ABI 1.10's `reserved`: its hosts pass 0 here, so 0 stays FH_V1, the default
+    pub blend: u32,
+    pub skip_pin: u32,
+    pub contrail: u32,
 }
 
 impl FhSessionOptions {
@@ -138,7 +142,9 @@ impl FhSessionOptions {
             precise_iterations: o.precise_iterations,
             skip_refine: u32::from(!o.refine),
             static_cell: sp.cell,
-            reserved: 0,
+            blend: crate::blend_code(o.blend),
+            skip_pin: u32::from(!o.pin),
+            contrail: crate::contrail_code(o.contrail),
         }
     }
 
@@ -183,6 +189,9 @@ impl FhSessionOptions {
         }
         o.precise_iterations = self.precise_iterations;
         o.refine = self.skip_refine == 0;
+        o.blend = crate::blend_from(self.blend)?;
+        o.pin = self.skip_pin == 0;
+        o.contrail = crate::contrail_from(self.contrail)?;
         if !self.tune.is_null() {
             let text = unsafe { CStr::from_ptr(self.tune) }.to_string_lossy();
             o.tune = flyhigh_engine::tune_table_from(&text);
@@ -200,7 +209,7 @@ pub unsafe extern "C" fn fh_engine_options_init(out: *mut FhEngineOptions, size:
     guard(-1, || unsafe { options_init(out, size, fh_engine_options_default()) })
 }
 
-/// As `fh_session_options_init`, for frames of `width` x `height`.
+/// As `fh_engine_options_init`, for frames of `width` x `height`.
 /// # Safety
 /// `out` is null or points to `size` writable bytes.
 #[no_mangle]

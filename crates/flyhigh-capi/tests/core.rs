@@ -1,15 +1,17 @@
 // The Core and the Stream over C; the tests that need a GPU are ignored by default.
 use flyhigh::{
-    fh_engine_create, fh_engine_destroy, fh_engine_info, fh_engine_options_default, fh_model_destroy,
-    fh_model_from_bytes, fh_model_info, fh_model_load, fh_session_add_input, fh_session_add_output, fh_session_create,
-    fh_session_destroy, fh_session_mid, fh_session_options_default, fh_session_pair, fh_session_read_rgba,
-    fh_session_report_json, fh_session_write_rgba, fh_stream_add_output, fh_stream_classify, fh_stream_create,
-    fh_stream_destroy, fh_stream_generate, fh_stream_next_input, fh_stream_options_default, fh_stream_push,
-    fh_stream_push_idle, fh_stream_read_rgba, fh_stream_remove_input, fh_stream_remove_output, fh_stream_write_rgba,
-    FhClassification, FhPush, FhSessionOptions, FhStreamOptions,
+    fh_engine_create, fh_engine_destroy, fh_engine_info, fh_engine_options_default, fh_generator_create,
+    fh_generator_destroy, fh_generator_pop, fh_generator_push, fh_model_destroy, fh_model_from_bytes, fh_model_info,
+    fh_model_load, fh_options_init, fh_session_add_input, fh_session_add_output, fh_session_create, fh_session_destroy,
+    fh_session_mid, fh_session_options_default, fh_session_pair, fh_session_read_rgba, fh_session_report_json,
+    fh_session_write_rgba, fh_stream_add_output, fh_stream_classify, fh_stream_create, fh_stream_destroy,
+    fh_stream_generate, fh_stream_next_input, fh_stream_options_default, fh_stream_push, fh_stream_push_idle,
+    fh_stream_read_rgba, fh_stream_remove_input, fh_stream_remove_output, fh_stream_set_warp_options,
+    fh_stream_write_rgba, fh_warp_options_init, FhClassification, FhOptions, FhPush, FhSessionOptions, FhStreamOptions,
+    FhWarpOptions,
 };
 use flyhigh_engine::stream::{HeldFrames, Mode, SceneCut, StreamOptions};
-use flyhigh_engine::{Internal, PreciseMotion, RenderSampling, SessionOptions, StaticProtection};
+use flyhigh_engine::{Blend, Contrail, Internal, PreciseMotion, RenderSampling, SessionOptions, StaticProtection};
 use std::ffi::{c_char, CStr, CString};
 
 const W: u32 = 256;
@@ -51,6 +53,8 @@ fn session_options_round_trip_through_the_c_struct() {
             refine: false,
             ..SessionOptions::new(1920, 1080)
         },
+        SessionOptions { blend: Blend::Soft, pin: false, contrail: Contrail::Off, ..SessionOptions::new(1920, 1080) },
+        SessionOptions { blend: Blend::Decisive, contrail: Contrail::On, ..SessionOptions::new(1280, 720) },
     ] {
         assert_eq!(unsafe { FhSessionOptions::from_rust(&o).to_rust() }.unwrap(), o);
     }
@@ -147,6 +151,13 @@ fn a_c_host_generates_an_inbetween_through_the_core_and_the_stream() {
     let sto = fh_stream_options_default();
     let st = unsafe { fh_stream_create(e, m, &so, &sto) };
     assert!(!st.is_null(), "{}", last_error());
+    let mut wo = unsafe { std::mem::zeroed::<FhWarpOptions>() };
+    assert_eq!(unsafe { fh_warp_options_init(&mut wo, std::mem::size_of::<FhWarpOptions>()) }, 0);
+    wo.reserved = 1;
+    assert_eq!(unsafe { fh_stream_set_warp_options(st, e, &wo) }, -1);
+    assert!(last_error().contains("reserved"), "{}", last_error());
+    wo.reserved = 0;
+    assert_eq!(unsafe { fh_stream_set_warp_options(st, e, &wo) }, 0, "{}", last_error());
     let s0 = unsafe { fh_stream_next_input(st, std::ptr::null(), 0) };
     assert_eq!(unsafe { fh_stream_write_rgba(st, e, s0 as u32, f0.as_ptr(), f0.len()) }, 0, "{}", last_error());
     let mut push = FhPush { ready: 0, base_slot: 0, stats_pending: 0, start_pts: 0.0, end_pts: 0.0 };
@@ -185,6 +196,50 @@ fn a_c_host_generates_an_inbetween_through_the_core_and_the_stream() {
     assert_eq!(unsafe { fh_stream_add_output(st, e) }, 0, "the next output takes the removed index");
     unsafe {
         fh_stream_destroy(st);
+        fh_model_destroy(m);
+        fh_engine_destroy(e);
+    }
+}
+
+#[test]
+#[ignore]
+fn a_c_generator_takes_the_realtime_options_and_refuses_unknown_ones() {
+    let e = unsafe { fh_engine_create(&fh_engine_options_default()) };
+    if e.is_null() {
+        eprintln!("skipped: {}", last_error());
+        return;
+    }
+    let dir = CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/flyhighfg2s")).unwrap();
+    let m = unsafe { fh_model_load(dir.as_ptr()) };
+    assert!(!m.is_null(), "{}", last_error());
+    let mut o = unsafe { std::mem::zeroed::<FhOptions>() };
+    assert_eq!(unsafe { fh_options_init(&mut o, std::mem::size_of::<FhOptions>(), W, H) }, 0);
+    assert_eq!((o.blend, o.skip_pin, o.contrail), (0, 0, 0));
+    for (field, value, message) in [(0, 7, "unknown blend 7"), (2, 9, "unknown contrail 9")] {
+        let mut bad = o;
+        *[&mut bad.blend, &mut bad.skip_pin, &mut bad.contrail][field] = value;
+        assert!(unsafe { fh_generator_create(e, m, &bad) }.is_null());
+        assert!(last_error().contains(message), "{}", last_error());
+    }
+    let mut mids = Vec::new();
+    for (blend, contrail) in [(0, 0), (2, 2)] {
+        let o = FhOptions { blend, skip_pin: 1, contrail, fast_render: 1, ..o };
+        let g = unsafe { fh_generator_create(e, m, &o) };
+        assert!(!g.is_null(), "{}", last_error());
+        let (f0, f1) = (frame(0.0), frame(8.0));
+        assert_eq!(unsafe { fh_generator_push(g, f0.as_ptr(), f0.len(), 2) }, 1, "{}", last_error());
+        let mut got = vec![0u8; (W * H * 4) as usize];
+        let (mut phase, mut real) = (0f32, 0i32);
+        assert_eq!(unsafe { fh_generator_pop(g, got.as_mut_ptr(), got.len(), &mut phase, &mut real) }, 1);
+        assert_eq!(unsafe { fh_generator_push(g, f1.as_ptr(), f1.len(), 2) }, 2, "{}", last_error());
+        assert_eq!(unsafe { fh_generator_pop(g, got.as_mut_ptr(), got.len(), &mut phase, &mut real) }, 1);
+        assert_eq!((phase, real), (0.5, 0));
+        assert_inbetween(&got);
+        mids.push(got);
+        unsafe { fh_generator_destroy(g) };
+    }
+    assert!(mae(&mids[0], &mids[1]) > 0.0, "soft blend without FH_Contrail is another render than the defaults");
+    unsafe {
         fh_model_destroy(m);
         fh_engine_destroy(e);
     }

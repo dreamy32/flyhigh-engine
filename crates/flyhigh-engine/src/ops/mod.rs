@@ -1,5 +1,6 @@
 //! The kernels as plan steps: every `Gpu` method here records dispatches and returns the output tensor.
 
+pub mod contrail;
 pub mod conv;
 pub mod elementwise;
 pub mod interp;

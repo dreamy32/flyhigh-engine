@@ -2,7 +2,6 @@
  "meta": {
   "model": "FlyHighFG",
   "format_version": 1,
-  "source_checkpoint": "flyhighfg_v6s.pt",
   "train_step": 130000,
   "cfg": {
    "c8": 36,
@@ -63,7 +62,6 @@
    "flow_t",
    "vis_t"
   ],
-  "note": "offset in f16 elements; see spec FLYHIGHFG_SPEC.md \u00a710 for operator/side-channel semantics",
   "render_sampling": "bicubic"
  },
  "tensors": {

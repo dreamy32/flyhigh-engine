@@ -37,8 +37,12 @@ let rgba = s.read_rgba(out)?.block(engine.gpu())?;            // or present s.ou
   (`model.info()`: name, training step, graph size, render sampler, format version). Several models may live beside
   one engine.
 - `SessionOptions::new(w, h)` is the defaults; fields: `internal` (`Auto`: the 480-line rung above 960 px; `Frame`;
-  `Size(w, h)`), `k` (1 to 3), `repair` (0 to 2), `render` (`Model`, `Bilinear`, `Bicubic`), `static_protection`
-  (`Some(StaticProtection { frames, tolerance })`), `fast_render`, `linear_t`, `keep_maps`, `tune`.
+  `Size(w, h)`), `k` (0 auto, 1 to 3), `repair` (0 to 2), `render` (`Model`, `Bilinear`, `Bicubic`),
+  `static_protection` (`Some(StaticProtection { frames, tolerance, cell })`), `fast_render`, `linear_t`, `keep_maps`,
+  `protection_mask`, `nearest_source`, `precise_motion` (`Off`, `On`, `Auto`) with `precise_budget_ms` /
+  `precise_iterations`, `refine`, `tune`, and for realtime `blend` (`Blend::FhV1`, `Decisive`, `Soft`), `pin` and
+  `contrail` (`Contrail::Mouse`, `On`, `Off`; FlyHighFG and a Core `Session` ignore it, a `Stream` or a `Generator`
+  runs it). FH_V1 and FH_Pin need `fast_render`.
   `validate()` names the field and the reason; `Session::new` validates.
 - `Session`: `add_input` / `add_output`, `input_texture` / `output_texture` (and views), `write_rgba`, `write_mask`
   (the protection mask of `protection_mask`, one byte per pixel), `read_rgba`
@@ -50,8 +54,9 @@ let rgba = s.read_rgba(out)?.block(engine.gpu())?;            // or present s.ou
   `interop::d3d11_shared_texture(&engine, handle, &SharedTexture::rgba8(w, h))` imports a D3D11 shared texture into
   the Vulkan device without a copy for exactly that. A host on its own Vulkan device (Windows, Linux) hands frames over
   through `vulkan_interop`: exported buffers (`import_buffer`) and timeline semaphores (`import_semaphore`), with
-  `copy_in` into an input slot after a wait and `copy_out` from an output slot before a signal ([C API](api-c.md#vulkan-interop)).
-  The three imports are `unsafe`: the engine cannot check that a raw handle names what the host says it does.
+  `copy_in` into an input slot after a wait and `copy_out` from an output slot before a signal
+  ([C API](api-c.md#vulkan-interop)). The three imports are `unsafe`: the engine cannot check that a raw handle names
+  what the host says it does.
 
 ## Stream
 
@@ -70,21 +75,22 @@ match stream.generate(engine.gpu(), 0.5, out)? { Generated::Written => present(o
 
 `StreamOptions`: `mode` (`Realtime`, `Video` with one frame of lookahead), `cadence` (anime on twos, video mode),
 `scene_cut` (`Some(SceneCut { threshold })`, default 0.06), `held_frames` (`Some(HeldFrames { mean, max })`, default
-off), `inputs` / `outputs` created up front. `push_timed` and `generate_timed` submit the same work and
-return no `TimedRun` when timing is unavailable or all readback slots are busy. Await
-`TimedRun::finish` (or `block(gpu)` natively) for total GPU milliseconds, or `finish_parts` (`block_parts(gpu)`
-natively) to see the once-per-pair linear-path setup and the frame render separately. `stream.report()` counts pushes, pairs,
-mids, and classifications. Details:
-[ARCHITECTURE.md](../ARCHITECTURE.md).
+off), `inputs` / `outputs` created up front. `push_timed` and `generate_timed` submit the same work and return no
+`TimedRun` when timing is unavailable or all readback slots are busy. Await `TimedRun::finish` (or `block(gpu)`
+natively) for total GPU milliseconds, or `finish_parts` (`block_parts(gpu)` natively) to see the once-per-pair
+linear-path setup and the frame render separately. `stream.report()` counts pushes, pairs, mids and classifications.
+Details: [ARCHITECTURE.md](../ARCHITECTURE.md).
 
 `SessionOptions { precise_motion: PreciseMotion::Auto, k: 0, precise_budget_ms, .. }` (`k` 0, auto, is the default):
 `stream.warm_up(gpu)` times what a source frame costs at x2 (the pair stage, the t-dependent network and one frame)
-and steps down until it fits the budget: precise motion with three refinements (or `precise_iterations`), then two,
-then the plain stage with two passes, one, one without the residual head (`refine`), that with static protection on
-2 x 2 cells (`StaticProtection::cell` 2, with the fast render and no protection mask) and, with `internal` auto, a
-network on 352 and on 264 lines of a 1080p frame (slots, imported textures and the mask stay);
-`report().precise_motion`, `precise_iterations`, `k`, `refine`, `static_cell` and `precise_pair_ms` say which and why. The timing
-submits runs back to back until one fits the budget or, for the first stage, for `PRECISE_PROBE_RAMP_MS` of GPU time,
+and steps down until it fits the budget: precise motion on the frame's own size (frames above 800 lines with
+`internal` auto and `precise_iterations` 0; it must fit half the budget), then with three refinements (or
+`precise_iterations`) on the 800-line picture, then two, then the plain stage with two passes, one, one without the
+residual head (`refine`) and FH_Pin, that with static protection on 2 x 2 cells (`StaticProtection::cell` 2, with the
+fast render and no protection mask) and, with `internal` auto, a network on 352 and on 264 lines of a 1080p frame
+(slots, imported textures and the mask stay); `report().precise_motion`, `precise_iterations`, `k`, `refine`,
+`static_cell` and `precise_pair_ms` say which and why. The timing submits runs back to back until one fits the budget
+or, for the first stage, for `PRECISE_PROBE_RAMP_MS` of GPU time,
 so a GPU that idled is not judged by its lower clocks. In a browser, where the GPU time comes back asynchronously,
 `precise_probe` gives the steps to time, `Gpu::gpu_time_for_budget_ms_async` times them against `probe_budget_ms` and
 `precise_settle` takes the result (`settle_precise().await` does all three).
@@ -95,10 +101,11 @@ must keep polling the device until the result is ready; the blocking methods han
 Camera warp for games: `stream.mouse(gpu, t_ms, dx, dy)` per mouse event (on the clock of `push`'s timestamps:
 arrival times in host ms), `stream.set_mouse_captured(bool)`, and at present time
 `stream.warp(gpu, Shown::Input(slot) | Shown::Output(slot), out, now_ms)?`: true when output slot `out` holds the
-turned frame. `stream.set_warp_options(gpu, WarpOptions { hfov_deg, .. })?` sets the game's field of view and the
-screen-lock thresholds at any time ([options.md](options.md#warp-options)); with `protection_mask` in the session
-options, the pixels `write_mask` protects are also kept in place by the warp and left out of its shift search. The
-pieces are public for other hosts: `warp::CameraWarp` (GPU measurement and render on any textures) and
+turned frame. `stream.set_warp_options(gpu, WarpOptions { hfov_deg, .. })?` sets the game's field of view, the
+screen-lock thresholds and `middles` (realtime with the fast render: each generated frame rendered from the camera
+the mouse had at its own moment) at any time ([options.md](options.md#warp-options)); with `protection_mask` in the
+session options, the pixels `write_mask` protects are also kept in place by the warp and left out of its shift
+search. The pieces are public for other hosts: `warp::CameraWarp` (GPU measurement and render on any textures) and
 `warp::InputCalibrator` (pure logic) ([integration guide](integration.md#input-latency-the-camera-warp)).
 
 ## Pacer
@@ -136,8 +143,9 @@ processes' on Windows (`Ok(false)` elsewhere): see [integration.md](integration.
 `pacer.cost_sample(now, Stage::Mid, ms)` feeds measured GPU times, `mode_change` opens the settle window after a
 fullscreen change, `reset` forgets the history on a seek, `report()` says what was decided, measured and dropped and
 why; `record(host)` makes the pacer record every call from then on as a `trace v1` (`trace()`, `stop_recording()`)
-that `pacer::trace::replay` reproduces bit for bit. Every heuristic is an option of `PacerOptions` with the default in [ARCHITECTURE.md](../ARCHITECTURE.md). `pacer::trace`
-records and replays sessions (`flyhigh-dev replay`). `examples/player` is the whole loop in one file.
+that `pacer::trace::replay` reproduces bit for bit. Its tunable heuristics are options of `PacerOptions` with the
+defaults in [ARCHITECTURE.md](../ARCHITECTURE.md). `pacer::trace` records and replays sessions (`flyhigh-dev replay`).
+`examples/player` is the whole loop in one file.
 
 ## CPU convenience: `api::Engine` and `api::Generator`
 
@@ -153,9 +161,12 @@ for frame in source_frames {                                       // RGBA8, wid
 }
 ```
 
-`Options` mirrors `SessionOptions` plus `mode` and `cadence`; `push` returns the frames to display in order (realtime:
-the in-betweens of (previous, this), then this frame; video: the interval two frames back after the third push). It
-uploads and reads back every frame; GPU hosts use the Core and the Stream instead.
+`Options` holds the session options a CPU host sets (not precise motion, `nearest_source`, the protection mask or
+`keep_maps`) plus `mode` and `cadence`; `push` returns the frames to display in order (realtime: the in-betweens of
+(previous, this), then this frame; video: the interval two frames back after the third push). In realtime
+`push_at(&engine, &frame, &[0.3, 0.7])` generates the in-betweens at the given phases, each in (0, 1), instead of
+evenly spaced ones; video mode refuses it. It uploads and reads back every frame; GPU hosts use the Core and the
+Stream instead.
 
 ## Lower level
 

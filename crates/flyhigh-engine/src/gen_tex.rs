@@ -2,11 +2,11 @@
 //! the host writes into), the runtime runs the pair stage on any two slots and synthesises output frames into storage
 //! texture views, with no CPU bytes. Same contract as `api::Generator`:
 //! - Realtime: `push_slot(s)` runs the pair (previous slot, s); `generate(t, out)` synthesises phase t of that pair.
-//! - Video: one frame of lookahead and three rotating pair contexts (prev / cur / next). `push_slot(s)` runs the pair
-//!   (previous, s) in the "next" context; the interval that can now be generated is [f_{n-2}, f_{n-1}) = the "cur"
-//!   context. With `cadence`, each pair's jump / hold statistics (GMHS maps) re-time elements animated on 2s: the real
-//!   slot of the interval is then synthesised too (`generate(0.0, out)` returns true) and the host must present that
-//!   output instead of its source frame.
+//! - Video: one frame of lookahead and rotating pair contexts (prev / cur / next; without cadence cur / next).
+//!   `push_slot(s)` runs the pair (previous, s) in the "next" context; the interval that can now be generated is
+//!   [f_{n-2}, f_{n-1}) = the "cur" context. With `cadence`, each pair's jump / hold statistics (GMHS maps) re-time
+//!   elements animated on 2s: the real slot of the interval is then synthesised too (`generate(0.0, out)` returns
+//!   true) and the host must present that output instead of its source frame.
 //!
 //! Statistics come back through a tagged async readback. Hosts resolve it before the interval's first `generate`.
 use crate::gmhs::{CadenceScratch, PairStats, StatsRun};
@@ -78,6 +78,12 @@ pub struct TexOptions {
     pub refine: bool,
     /// Static protection on 2 x 2 cells of the frame (`StaticProtection::cell` 2), a stage `k` auto steps down to.
     pub static_half: bool,
+    /// `SessionOptions::blend`, realtime only; FH_V1 needs the fast render, without it the blend is soft
+    pub blend: crate::Blend,
+    /// `SessionOptions::pin`, realtime with the fast render only
+    pub pin: bool,
+    /// `SessionOptions::contrail`, realtime only
+    pub contrail: crate::Contrail,
 }
 impl TexOptions {
     /// defaults: k 1, internal size `default_internal`, realtime, repair `DEFAULT_REPAIR`, no cadence, model sampler,
@@ -107,6 +113,9 @@ impl TexOptions {
             precise_iterations: crate::options::PRECISE_ITERATIONS,
             refine: true,
             static_half: false,
+            blend: crate::options::blend_default(),
+            pin: crate::options::pin_default(),
+            contrail: crate::options::contrail_default(),
         }
     }
 }
@@ -283,7 +292,13 @@ impl GenTex {
     ) -> Result<GenTex> {
         let mut opts = opts;
         opts.precise &= crate::options::precise_applies(opts.w, opts.h);
+        if let Some(n) = blob.lifted_iterations {
+            opts.precise_iterations = opts.precise_iterations.min(n);
+        }
         anyhow::ensure!((1..=3).contains(&opts.k), "k must be 1..3");
+        if let Some((lo, hi)) = blob.k_range {
+            anyhow::ensure!((lo..=hi).contains(&opts.k), "k {} is outside the model's K_range {lo}..={hi}", opts.k);
+        }
         anyhow::ensure!(opts.repair <= 2, "repair must be 0..2");
         anyhow::ensure!(opts.w >= 64 && opts.h >= 64, "frame size too small (min 64 x 64)");
         anyhow::ensure!(
@@ -308,14 +323,21 @@ impl GenTex {
             fast_render: opts.fast_render && !cadence,
             protection_mask: opts.protection_mask,
             // TODO: realtime only; video keeps the soft blend until it is validated there
-            decisive: crate::options::decisive_default() && opts.mode == TexMode::Realtime,
+            // FH_V1 on the fast render only: the exact static render with the pick binds nine storage buffers (limit 8)
+            decisive: opts.mode == TexMode::Realtime
+                && (opts.blend == crate::Blend::Decisive || (opts.blend == crate::Blend::FhV1 && opts.fast_render)),
+            coherent: opts.blend == crate::Blend::FhV1,
+            contrail: opts.contrail != crate::Contrail::Off && opts.mode == TexMode::Realtime,
+            contrail_gate: opts.contrail == crate::Contrail::Mouse,
             // render_tex has no three-pair gate, and the ungated still test smears textured pans
             still: crate::options::still_default() && opts.mode == TexMode::Realtime && !opts.fast_render,
+            pin: opts.pin && opts.mode == TexMode::Realtime && opts.fast_render,
             near: opts.near,
             cascade: crate::options::cascade_for(opts.precise, opts.precise_iterations).0,
             cascade_iters: crate::options::cascade_for(opts.precise, opts.precise_iterations).1,
             refine: opts.refine,
             static_half: opts.static_half,
+            vis4: blob.vis4,
         };
         let mut sess = Vec::new();
         let mut resources = PlanResources::default();
@@ -507,6 +529,20 @@ impl GenTex {
             pan.borrow_mut().search(gpu, pair, a, b, &mut steps);
         }
         steps
+    }
+    /// The last pair's stage again, for its GPU time (`SessionExt::pair_rerun_steps`).
+    fn last_pair_rerun(&self, gpu: &Gpu) -> Option<Vec<Step>> {
+        let n = self.slots.len();
+        if n < 2 {
+            return None;
+        }
+        let (a, b) = (self.slots[n - 2], self.slots[n - 1]);
+        let (a, b) = ((a, &self.ins[a].1), (b, &self.ins[b].1));
+        let mut steps = self.sess[0].pair_rerun_steps(gpu, a, b);
+        if let Some(pan) = &self.pan {
+            pan.borrow_mut().search(gpu, 0, a, b, &mut steps);
+        }
+        Some(steps)
     }
 
     fn repair_pan(&self, gpu: &Gpu, steps: &mut Vec<Step>, pair: usize, slots: (usize, usize), out: usize, t: f32) {
@@ -701,8 +737,7 @@ impl GenTex {
 
     /// The pair stage over the last two frames pushed, to run again for its GPU time; None before two pushes.
     pub fn last_pair_steps(&self, gpu: &Gpu) -> Option<Vec<Step>> {
-        let n = self.slots.len();
-        (n >= 2).then(|| self.pair_steps(gpu, 0, self.slots[n - 2], self.slots[n - 1]))
+        self.last_pair_rerun(gpu)
     }
 
     /// What a source frame costs at x2 over the last two frames pushed, to run again for its GPU time: the pair stage,
@@ -714,7 +749,7 @@ impl GenTex {
             return None;
         }
         let (sa, sb) = (self.slots[n - 2], self.slots[n - 1]);
-        let mut steps = self.pair_steps(gpu, 0, sa, sb);
+        let mut steps = self.last_pair_rerun(gpu)?;
         let s = &self.sess[0];
         let (a, b, o) = ((sa, &self.ins[sa].1), (sb, &self.ins[sb].1), (out, &self.outs[out].1));
         if s.is_fast() && self.opts.linear_t {
@@ -737,10 +772,23 @@ impl GenTex {
         if self.opts.mode != TexMode::Realtime || self.slots.len() < 2 {
             return None;
         }
-        let (sa, sb) = (self.slots[self.slots.len() - 2], self.slots[self.slots.len() - 1]);
-        let steps = self.pair_steps(gpu, 0, sa, sb);
-        Some(gpu.gpu_time_ms_n(&steps, 3))
+        Some(gpu.gpu_time_ms_n(&self.last_pair_rerun(gpu)?, 3))
     }
+    /// The fast render's camera correction of the frames generated from now on: the shift to the camera of the
+    /// frame's moment (x, y) and the camera's image motion from A to B (frame pixels); zeros for none.
+    pub fn set_camera(&self, cam: [f32; 4]) {
+        for s in &self.sess {
+            s.camera.set(cam);
+        }
+    }
+
+    /// `SessionExt::set_contrail_gate` on every session.
+    pub fn set_contrail_gate(&self, gpu: &Gpu, on: bool) {
+        for s in &self.sess {
+            s.set_contrail_gate(gpu, on);
+        }
+    }
+
     /// Synthesise phase `t` of the current interval into output slot `out`. Returns false when nothing was written
     /// (t == 0 without cadence re-timing: the host presents its own source frame).
     pub fn generate(&mut self, gpu: &Gpu, t: f32, out: usize) -> Result<bool> {

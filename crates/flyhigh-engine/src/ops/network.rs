@@ -45,6 +45,20 @@ impl Gpu {
         );
         (Tensor { buf: out, c: cout, h: la.h, w: la.w, c0: 0, scale: 1.0 }, vec![s])
     }
+    /// FlyHighFG2's global matching of two feature maps of the same size (plain, at most 64 channels, a multiple of 4),
+    /// `s` the scale of the cosine similarity: six channels, the expected displacement in cells A to B and B to A and
+    /// both peak probabilities.
+    pub fn gmatch(&self, fa: &Tensor, fb: &Tensor, s: f32) -> OpOutput {
+        // the kernel stages 16 vec4 of A per cell and walks B with A's strides
+        assert!(fa.is_plain() && fb.is_plain() && fa.c <= 64 && fa.c.is_multiple_of(4) && fa.c == fb.c);
+        assert!(fa.h == fb.h && fa.w == fb.w, "gmatch of {}x{} against {}x{}", fa.h, fa.w, fb.h, fb.w);
+        let cells = fa.h * fa.w;
+        let out = self.alloc((6 * cells) as usize);
+        let p = crate::ops::params::GmatchParams { c: fa.c, h: fa.h, w: fa.w, _a: 0, s, _b: 0, _c: 0, _d: 0 };
+        let st =
+            self.compute_step("gmatch", &[&fa.buf, &fb.buf], bytemuck::bytes_of(&p), &out, (cells.div_ceil(16), 2, 1));
+        (Tensor { buf: out, c: 6, h: fa.h, w: fa.w, c0: 0, scale: 1.0 }, vec![st])
+    }
     pub fn convex(&self, wt36: &Tensor, x: &Tensor) -> OpOutput {
         let (oh, ow) = (2 * x.h, 2 * x.w);
         let out = self.alloc((x.c * oh * ow) as usize);

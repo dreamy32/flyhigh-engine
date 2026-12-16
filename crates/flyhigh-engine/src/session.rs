@@ -5,9 +5,9 @@ use crate::gen_tex::{TexMode, TexOptions};
 use crate::gpu::readback::Readback;
 use crate::gpu::Release;
 use crate::options::Options;
-use crate::{Engine, Gpu, Model, NetOpts, OptionsError, SessionExt, Step, TimedRun, TuneTable};
+use crate::{Blob, Engine, Gpu, Model, NetOpts, OptionsError, SessionExt, Step, TimedRun, TuneTable};
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -30,6 +30,28 @@ pub enum RenderSampling {
     Model,
     Bilinear,
     Bicubic,
+}
+
+/// How an in-between mixes its two warped source frames where they disagree (`SessionOptions::blend`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Blend {
+    /// Weighted by the network's visibility.
+    Soft,
+    /// Each pixel takes the source its own visibility favours.
+    Decisive,
+    /// FH_V1: a region takes one source by the visibility vote around it.
+    FhV1,
+}
+
+/// FH_Contrail: an in-between's path bent by the acceleration across the previous pair (`SessionOptions::contrail`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Contrail {
+    Off,
+    On,
+    /// A learned bend fades out on large moves while a Stream's camera warp is on.
+    Mouse,
 }
 
 /// Whether the pair stage refines the motion on a larger picture (`SessionOptions::precise_motion`).
@@ -88,7 +110,8 @@ pub struct SessionOptions {
     /// two passes at its warm-up and keeps them when a source frame fits `precise_budget_ms`, else one; still over it,
     /// one without the residual head (`refine`), then that with static protection on 2 x 2 cells of the frame, then,
     /// with `internal` auto, a network on 352 and on 264 lines of a 1080p frame (coarser motion, softer on fine
-    /// detail). A Session runs two (on precise motion, one on its coarse level).
+    /// detail). A Session runs two (on precise motion, one on its coarse level). Auto runs no more passes than the
+    /// model's `default_K`: two for FlyHighFG, one for FlyHighFG2 and FlyHighFG2s.
     #[option(default = "0 (auto)", values = "0 = auto, 1 to 3")]
     pub k: u32,
     /// Periodic-structure repair of the flow (fences, railings, window grids under a camera pan), once per source pair.
@@ -97,7 +120,7 @@ pub struct SessionOptions {
     #[option(values = "0, 1, 2")]
     pub repair: u32,
     /// How the source frames are sampled when the in-between is rendered. The model manifest says what it was trained
-    /// with (the shipped model: bicubic). Override only to compare.
+    /// with (the shipped models: bicubic). Override only to compare.
     #[option(default = "the model's", values = "model, bilinear, bicubic", c = "render (0, 1, 2)")]
     pub render: RenderSampling,
     /// Keeps what did not move still: pixels unchanged for the last `frames` source frames that also stayed put while
@@ -114,13 +137,14 @@ pub struct SessionOptions {
     )]
     pub static_protection: Option<StaticProtection>,
     /// Renders the in-between straight from the source textures into the output (one RGBA texel per tap, no
-    /// full-resolution intermediate): the quality of the exact render, cheaper per generated frame. Needs an internal
-    /// size below the frame size; the texture path only.
+    /// full-resolution intermediate): the quality of the exact render, cheaper per generated frame. The texture path
+    /// only.
     #[option(values = "on, off", c = "fast_render (0, 1)")]
     pub fast_render: bool,
     /// With fast render: the t-dependent part of the network runs once per source pair (at t = 0.5) and the other
-    /// phases scale its motion linearly, so each further generated frame is only a render. Motion that bends within
-    /// one source interval is followed less closely.
+    /// phases scale its motion linearly, so each further generated frame is only a render. A frame off the middle
+    /// reads the motion where its pixel stood at the middle. Motion that bends within one source interval is followed
+    /// less closely: under `contrail` the bend places the middle, and the other phases lie on straight lines from it.
     #[option(values = "on, off", c = "linear_t (0, 1)")]
     pub linear_t: bool,
     /// Keep the repair stage's maps after the pair: the Stream's cadence re-timing reads them. Raises `repair` to 1.
@@ -141,11 +165,13 @@ pub struct SessionOptions {
     pub nearest_source: bool,
     /// Frames above 960 px on the long side: the motion is found on a 400-line picture and refined on an 800-line
     /// one (`internal` `Auto` picks that size; a frame of 800 lines or fewer, on half of it and the frame itself),
-    /// instead of one pass at 480 lines. More precise motion for more GPU time:
-    /// with `fast_render` (and `linear_t`) only the pair stage costs more, each generated frame costs the same. No effect
-    /// on smaller frames. The motion is refined three times on the 800-line picture. `auto`: a Stream keeps it when its
-    /// pair fits `precise_budget_ms` (measured at the warm-up), refined twice when only that fits, else runs the plain
-    /// pair stage. The environment variable `FH_PRECISE` (1 or auto) sets the default.
+    /// instead of one pass at 480 lines. More precise motion for more GPU time: with `fast_render` (and `linear_t`)
+    /// only the pair stage costs more, each generated frame costs the same. No effect on smaller frames. The motion is
+    /// refined three times on the 800-line picture (at most the model's `lifted_iterations`). `auto`: a
+    /// Stream keeps it when its pair fits `precise_budget_ms` (measured at the warm-up), refined twice when only that
+    /// fits, else runs the plain pair stage; on frames above 800 lines with `internal` auto it first tries the motion
+    /// on the frame's own size, within half the budget. The environment variable `FH_PRECISE` (1 or auto) sets the
+    /// default.
     #[option(default = "off", values = "on, off, auto", c = "precise_motion (0 off, 1 on, 2 auto)")]
     pub precise_motion: PreciseMotion,
     /// With `precise_motion` auto or `k` auto: the most GPU time a source frame may cost at x2 (the pair stage, the
@@ -153,9 +179,10 @@ pub struct SessionOptions {
     /// GPU timestamps; a device without them runs the cheapest one. A game host sharing the GPU sets it lower.
     #[option(default = "6", values = "> 0")]
     pub precise_budget_ms: f64,
-    /// Refinements of precise motion on the 800-line picture, 1 to 3; 0 = three. Under `precise_motion` auto a Stream
-    /// starts there and steps down: a host that remembers the stage a device kept last time starts it there and skips
-    /// timing the stages above, which a GPU without room for them pays for at every warm-up.
+    /// Refinements of precise motion on the 800-line picture, 1 to 3 (at most the model's `lifted_iterations`); 0 =
+    /// three. Under `precise_motion` auto a Stream starts there and steps down: a host that remembers the stage a
+    /// device kept last time starts it there and skips timing the stages above, which a GPU without room for them pays
+    /// for at every warm-up (a stage on the frame's own size is remembered by its internal size).
     #[option(default = "0 (three)", values = "0..3", c = "precise_iterations")]
     pub precise_iterations: u32,
     /// The residual head of the t-dependent network: a correction of the warped colours, about a fifth of that
@@ -163,6 +190,28 @@ pub struct SessionOptions {
     /// auto a Stream's stages below one pass leave it out when even that pass is over `precise_budget_ms`.
     #[option(default = "on", values = "on, off", c = "skip_refine (0 runs it, 1 leaves it out)")]
     pub refine: bool,
+    /// How an in-between mixes its two warped source frames where they disagree: `soft` weights them by the network's
+    /// visibility (two faint copies where the motion missed), `decisive` lets each pixel take the source its visibility
+    /// favours (seams there), `fh_v1` (FH_V1) lets a region take one source by the visibility vote over a box of about
+    /// 64 px, feathered where the vote is close, and with `linear_t` moves to the nearer source off the middle. `fh_v1`
+    /// needs `fast_render`, else it is `soft`; a Stream in video mode keeps `soft`. The environment variable `FH_BLEND`
+    /// (soft, decisive, fh_v1) sets the default.
+    #[option(default = "fh_v1", values = "soft, decisive, fh_v1", c = "blend (0 fh_v1, 1 decisive, 2 soft)")]
+    pub blend: Blend,
+    /// FH_Pin, with `fast_render`: where the source frames agree over a textured 5 x 5 patch but the two warped frames
+    /// do not, the pixel stands on the screen while the world behind it moves (a HUD panel, an icon too young for
+    /// static protection) and keeps the source frames' mean. A Stream in video mode leaves it out, and under `k` auto
+    /// its stages below one pass leave it out with the residual head. The environment variable `FH_PIN=0` sets the
+    /// default to off.
+    #[option(default = "on", values = "on, off", c = "skip_pin (0 runs it, 1 leaves it out)")]
+    pub pin: bool,
+    /// FH_Contrail, with a model that bends the motion path (others ignore it): an in-between follows the acceleration
+    /// seen across the previous pair instead of the straight path from one frame to the next. `mouse`: while a
+    /// Stream's camera warp is on, a learned bend fades out where a pair moves 12 to 24 px of an 800-line picture, as
+    /// a mouse flick does not keep the acceleration of the pair before it. A Stream in video mode and a Core session
+    /// leave it out. The environment variable `FH_CONTRAIL` (off, on, mouse) sets the default.
+    #[option(default = "mouse", values = "off, on, mouse", c = "contrail (0 mouse, 1 on, 2 off)")]
+    pub contrail: Contrail,
     /// Kernel choices from an earlier autotune on this device at this size (the text of a `TuneTable`); without one
     /// the engine tunes at the first build, or uses the fixed routing when the autotune is off.
     #[option(default = "none", values = "an autotune table", c = "tune (text, NULL = none)")]
@@ -200,6 +249,9 @@ impl SessionOptions {
             precise_budget_ms: crate::DEFAULT_PRECISE_BUDGET_MS,
             precise_iterations: 0,
             refine: true,
+            blend: crate::options::blend_default(),
+            pin: crate::options::pin_default(),
+            contrail: crate::options::contrail_default(),
             tune: None,
         }
     }
@@ -221,9 +273,11 @@ impl SessionOptions {
         }
     }
 
-    /// The pair stages a Stream may run, the most precise first: under `precise_motion` auto precise motion with
+    /// The pair stages a Stream may run, the most precise first: under `precise_motion` auto precise motion on the
+    /// frame's own size (`internal` auto, frames above 800 lines, no remembered `precise_iterations`), then with
     /// `precise_iterations` refinements and fewer down to two, then the plain stage with two passes and one under `k`
-    /// auto.
+    /// auto, then without the residual head and FH_Pin, then static protection on 2 x 2 cells, then the smaller
+    /// networks of `SMALL_STAGE_LINES`.
     pub(crate) fn tiers(&self) -> Vec<TexOptions> {
         let mut tiers = Vec::new();
         if self.precise() {
@@ -232,6 +286,11 @@ impl SessionOptions {
                 return vec![t];
             }
             let n = self.resolved_precise_iterations();
+            if self.internal == Internal::Auto && self.precise_iterations == 0 {
+                if let Some((iw, ih)) = crate::options::precise_full_internal(self.width, self.height) {
+                    tiers.push(TexOptions { iw, ih, ..t.clone() });
+                }
+            }
             for iterations in (n.min(2)..=n).rev() {
                 tiers.push(TexOptions { precise_iterations: iterations, ..t.clone() });
             }
@@ -240,8 +299,8 @@ impl SessionOptions {
         if self.k == 0 {
             tiers.push(TexOptions { k: 2, ..plain.clone() });
             tiers.push(TexOptions { k: 1, ..plain.clone() });
-            let mut lean = TexOptions { k: 1, refine: false, ..plain };
-            if self.refine {
+            let mut lean = TexOptions { k: 1, refine: false, pin: false, ..plain };
+            if self.refine || (self.pin && self.fast_render) {
                 tiers.push(lean.clone());
             }
             // then static protection on 2 x 2 cells: at the same cost it keeps more than the smaller networks below
@@ -261,6 +320,40 @@ impl SessionOptions {
             tiers.push(plain);
         }
         tiers
+    }
+
+    /// `tiers` for `blob`: `k` auto keeps the stages within the model's `default_K`, and its `lifted_iterations` caps
+    /// the precise stages, so the ones above its count become one stage.
+    pub(crate) fn model_tiers(&self, blob: &Blob) -> Vec<TexOptions> {
+        let mut tiers: Vec<TexOptions> = Vec::new();
+        for mut t in self.tiers() {
+            if self.k == 0 && blob.default_k.is_some_and(|d| t.k > d) {
+                continue;
+            }
+            if let Some(n) = blob.lifted_iterations {
+                t.precise_iterations = t.precise_iterations.min(n);
+            }
+            let same = tiers.last().is_some_and(|b| {
+                b.precise
+                    && t.precise
+                    && (b.iw, b.ih) == (t.iw, t.ih)
+                    && b.precise_iterations == t.precise_iterations
+                    && b.k == t.k
+                    && b.static_half == t.static_half
+            });
+            if !same {
+                tiers.push(t);
+            }
+        }
+        tiers
+    }
+
+    /// `resolved_k` for `blob`: auto runs no more than the model's `default_K`.
+    pub(crate) fn model_k(&self, blob: &Blob) -> u32 {
+        match (self.k, blob.default_k) {
+            (0, Some(d)) => self.resolved_k().min(d),
+            _ => self.resolved_k(),
+        }
     }
 
     /// precise motion is in effect for these options (`precise_motion` on a frame above 960 px)
@@ -321,6 +414,11 @@ impl SessionOptions {
 
     pub(crate) fn net_opts(&self, model: &Model) -> NetOpts {
         let s = self.static_protection.unwrap_or_default();
+        let iterations = self.resolved_precise_iterations();
+        let cascade = crate::options::cascade_for(
+            self.precise(),
+            model.blob().lifted_iterations.map_or(iterations, |n| iterations.min(n)),
+        );
         NetOpts {
             repair: if self.keep_maps { self.repair.max(1) } else { self.repair },
             keep_maps: self.keep_maps,
@@ -334,13 +432,20 @@ impl SessionOptions {
             static_tolerance: s.tolerance,
             fast_render: self.fast_render,
             protection_mask: self.protection_mask,
-            decisive: crate::options::decisive_default(),
+            // FH_V1 on the exact render keeps soft: with static protection its pick would bind a ninth storage buffer
+            decisive: self.blend == Blend::Decisive || (self.blend == Blend::FhV1 && self.fast_render),
+            coherent: self.blend == Blend::FhV1,
+            // a Core session is handed each pair on its own and cannot tell which pair came before
+            contrail: false,
+            contrail_gate: false,
             still: crate::options::still_default() && !self.fast_render,
+            pin: self.pin && self.fast_render,
             near: self.nearest_source,
-            cascade: crate::options::cascade_for(self.precise(), self.resolved_precise_iterations()).0,
-            cascade_iters: crate::options::cascade_for(self.precise(), self.resolved_precise_iterations()).1,
+            cascade: cascade.0,
+            cascade_iters: cascade.1,
             refine: self.refine,
             static_half: s.cell == 2,
+            vis4: model.blob().vis4,
         }
     }
 
@@ -373,6 +478,9 @@ impl SessionOptions {
             precise_iterations: self.resolved_precise_iterations(),
             refine: self.refine,
             static_half: s.cell == 2,
+            blend: self.blend,
+            pin: self.pin,
+            contrail: self.contrail,
         }
     }
 }
@@ -398,6 +506,12 @@ pub struct SessionReport {
     pub outputs: usize,
     pub pair_steps: usize,
     pub mid_steps: usize,
+    /// `blend` in effect: FH_V1 needs the fast render
+    pub blend: Blend,
+    /// FH_Pin runs: `pin` with the fast render
+    pub pin: bool,
+    /// FH_Contrail bends the path of the in-betweens: `contrail` with a model that has a plane of phases
+    pub contrail: bool,
 }
 
 pub struct Session {
@@ -405,6 +519,7 @@ pub struct Session {
     ext: SessionExt,
     opts: SessionOptions,
     internal: (u32, u32),
+    k: u32,
     /// Own slots only: `pair_views` pairs are the caller's to remember.
     pair: Cell<Option<(usize, usize)>>,
     /// linear_t: the t = 0.5 maps of the current pair are computed.
@@ -418,13 +533,17 @@ impl Session {
         let gpu = engine.shared();
         let (iw, ih) = opts.internal_size();
         let net = opts.net_opts(model);
+        let k = opts.model_k(model.blob());
+        if let Some((lo, hi)) = model.blob().k_range {
+            anyhow::ensure!((lo..=hi).contains(&k), "k {k} is outside the model's K_range {lo}..={hi}");
+        }
         let ext = SessionExt::new(
             &gpu,
             model.blob(),
             model.ops(),
             opts.width,
             opts.height,
-            opts.resolved_k(),
+            k,
             iw,
             ih,
             opts.tune.as_ref(),
@@ -436,6 +555,7 @@ impl Session {
             ext,
             opts: opts.clone(),
             internal: (iw, ih),
+            k,
             pair: Cell::new(None),
             half_done: Cell::new(false),
         })
@@ -755,7 +875,7 @@ impl Session {
             height: self.opts.height,
             internal_width: self.internal.0,
             internal_height: self.internal.1,
-            k: self.opts.resolved_k(),
+            k: self.k,
             repair: self.ext.net.repair,
             render: if self.ext.net.cubic { "bicubic" } else { "bilinear" },
             fast_render: self.ext.is_fast(),
@@ -768,6 +888,9 @@ impl Session {
             outputs: self.ext.outs.len(),
             pair_steps: self.ext.plan_pair.len(),
             mid_steps: self.ext.plan_mid.len(),
+            blend: self.ext.blend(),
+            pin: self.ext.net.pin,
+            contrail: self.ext.contrail_bends(),
         }
     }
 }
@@ -779,7 +902,20 @@ mod tests {
     #[test]
     fn auto_steps_down_through_lighter_stages() {
         let stages = |o: &SessionOptions| o.tiers().iter().map(|t| (t.k, t.refine, t.iw, t.ih)).collect::<Vec<_>>();
-        let o = SessionOptions { precise_motion: PreciseMotion::Off, ..SessionOptions::new(1920, 1080) };
+        let precise = SessionOptions { precise_motion: PreciseMotion::Auto, ..SessionOptions::new(1920, 1080) };
+        let it = |o: &SessionOptions| {
+            o.tiers().iter().map(|t| (t.precise, t.precise_iterations, t.iw, t.ih)).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            it(&precise)[..3],
+            [(true, 3, 1920, 1056), (true, 3, 1408, 800), (true, 2, 1408, 800)],
+            "the frame's own size first, then the 800-line rung"
+        );
+        let remembered = SessionOptions { precise_iterations: 3, ..precise.clone() };
+        assert_eq!(it(&remembered)[0], (true, 3, 1408, 800), "a remembered stage skips the full one");
+        let small = SessionOptions { precise_motion: PreciseMotion::Auto, ..SessionOptions::new(1408, 800) };
+        assert_eq!(it(&small)[0], (true, 3, 1408, 800), "no full stage where 800 lines are the frame");
+        let o = SessionOptions { precise_motion: PreciseMotion::Off, pin: true, ..SessionOptions::new(1920, 1080) };
         assert_eq!(
             stages(&o),
             [
@@ -799,7 +935,8 @@ mod tests {
         assert_eq!(stages(&k1).len(), 1, "a fixed k keeps its stage");
         let small = SessionOptions { precise_motion: PreciseMotion::Off, ..SessionOptions::new(640, 360) };
         assert!(stages(&small).iter().all(|s| s.3 <= 360), "no stage above the frame");
-        let protected = SessionOptions { static_protection: Some(Default::default()), fast_render: true, ..o.clone() };
+        let protected =
+            SessionOptions { static_protection: Some(Default::default()), fast_render: true, pin: true, ..o.clone() };
         let half: Vec<_> = protected.tiers().iter().map(|t| (t.static_half, t.refine, t.ih)).collect();
         assert_eq!(
             half,
@@ -813,10 +950,37 @@ mod tests {
             ],
             "static protection on 2 x 2 cells before the smaller networks, and kept on them"
         );
+        let pins: Vec<_> = protected.tiers().iter().map(|t| t.pin).collect();
+        assert_eq!(pins, [true, true, false, false, false, false], "FH_Pin leaves with the residual head");
+        let pinned =
+            SessionOptions { refine: false, fast_render: true, internal: Internal::Size(856, 480), ..o.clone() };
+        assert_eq!(pinned.tiers().iter().map(|t| t.pin).collect::<Vec<_>>(), [true, true, false, false]);
         let slow = SessionOptions { fast_render: false, ..protected };
         assert!(
             slow.tiers().iter().all(|t| !t.static_half),
             "the full-resolution render keeps its per-pixel protection"
         );
+    }
+
+    #[test]
+    fn the_model_meta_bounds_the_auto_stages() {
+        let blob = |meta: &str| {
+            Blob::from_parts(Vec::new(), format!(r#"{{"tensors": {{}}, "meta": {meta}}}"#).as_bytes()).unwrap()
+        };
+        let (k1, k2, plain) = (blob(r#"{"default_K": 1}"#), blob(r#"{"default_K": 2}"#), blob("{}"));
+        let o = SessionOptions { precise_motion: PreciseMotion::Off, ..SessionOptions::new(1920, 1080) };
+        assert_eq!(o.model_tiers(&k2).len(), o.tiers().len(), "FlyHighFG keeps every stage");
+        assert_eq!(o.model_tiers(&plain).len(), o.tiers().len(), "a model without the meta keeps every stage");
+        let one = o.model_tiers(&k1);
+        assert!(!one.is_empty() && one.iter().all(|t| t.k == 1), "no stage above the model's passes");
+        assert_eq!(one.len(), o.tiers().len() - 1, "only the two-pass stage leaves");
+        let fixed = SessionOptions { k: 2, ..o.clone() };
+        assert_eq!(fixed.model_tiers(&k1)[0].k, 2, "a k the host sets is kept");
+        assert_eq!((o.model_k(&k1), o.model_k(&k2), o.model_k(&plain), fixed.model_k(&k1)), (1, 2, 2, 2));
+        let lifted = blob(r#"{"lifted_iterations": 2}"#);
+        let precise = SessionOptions { precise_motion: PreciseMotion::Auto, ..SessionOptions::new(1920, 1080) };
+        let it: Vec<_> =
+            precise.model_tiers(&lifted).iter().filter(|t| t.precise).map(|t| (t.precise_iterations, t.ih)).collect();
+        assert_eq!(it, [(2, 1056), (2, 800)], "three iterations become two, the same stage once");
     }
 }

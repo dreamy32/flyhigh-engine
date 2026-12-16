@@ -1,9 +1,10 @@
 enable f16;
 // Fused render: Q-res flow/vis/R upsampled, A/B warped, visibility blend + residual; one thread per output pixel
-// pp.decisive: bit 0 the trusted frame where the warped frames disagree, bit 1 the still test (keep still pixels)
+// pp.decisive (NetOpts::render_flags): bit 0 the trusted frame where the warped frames disagree, bit 1 the still
+// test (keep still pixels), bit 4 the fourth visibility class
 // unchanged pairs before the still test (static variant) believes a pixel stayed
 const STILL_RUN: f32 = 3.0;
-struct Par { H: u32, W: u32, hq: u32, wq: u32, f0: u32, v0: u32, fsx: f32, fsy: f32, vs: f32, cubic: u32, min_age: u32, decisive: u32 };   // flow_tq / vis_tq may be views; fsx/fsy: flow scale per axis
+struct Par { H: u32, W: u32, hq: u32, wq: u32, f0: u32, v0: u32, fsx: f32, fsy: f32, vs: f32, cubic: u32, min_age: u32, decisive: u32, t: f32, _a: u32, _b: u32, _c: u32 };   // flow_tq / vis_tq may be views; fsx/fsy: flow scale per axis
 @group(0) @binding(0) var<storage, read> A: array<f16>;
 @group(0) @binding(1) var<storage, read> B: array<f16>;
 @group(0) @binding(2) var<storage, read> flow_tq: array<f16>;
@@ -96,6 +97,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let m = max(v0, max(v1, v2));
     let e0 = exp(v0 - m); let e1 = exp(v1 - m); let e2 = exp(v2 - m); let s = e0 + e1 + e2;
     var wa_w = (e0 + 0.5 * e2) / s; var wb_w = (e1 + 0.5 * e2) / s;
+    // the fourth class, in place: its share of the four goes from the warped blend to the unwarped sources mixed by t
+    var wp = 0.0;
+    if ((pp.decisive & 16u) != 0u) {
+        let v3 = qvis(3u, m_y0, m_y1, m_x0, m_x1, mfx, mfy);
+        let m4 = max(m, v3);
+        let e3 = exp(v3 - m4);
+        wp = e3 / (s * exp(m - m4) + e3);
+    }
 
     let gxa = f32(x) + f0; let gya = f32(y) + f1;
     let gxb = f32(x) + f2; let gyb = f32(y) + f3;
@@ -161,7 +170,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         bwa = mix(wa_w, pa, k); bwb = mix(wb_w, 1.0 - pa, k); rk = rk_edge * (1.0 - k);
     }
     // static hook
-    let o = clamp(mix(ca * bwa + cb * bwb + cr * rk, own, stillw), vec3<f32>(0.0), vec3<f32>(1.0));
+    var mv = ca * bwa + cb * bwb + cr * rk;
+    if (wp > 0.0) {
+        var ownt = vec3<f32>(0.0);
+        for (var c: u32 = 0u; c < 3u; c = c + 1u) {
+            let i = (c * pp.H + y) * pp.W + x;
+            ownt[c] = mix(f32(A[i]), f32(B[i]), pp.t);
+        }
+        mv = mix(mv, ownt, wp);
+    }
+    let o = clamp(mix(mv, own, stillw), vec3<f32>(0.0), vec3<f32>(1.0));
     for (var c: u32 = 0u; c < 3u; c = c + 1u) {
         outp[(c * pp.H + y) * pp.W + x] = f16(o[c]);
     }

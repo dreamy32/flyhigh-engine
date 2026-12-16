@@ -205,10 +205,24 @@ pub struct StreamReport {
     /// a stage auto kept below one pass without the residual head ask for it), 0 without static protection.
     #[serde(default)]
     pub static_cell: u32,
+    /// `SessionOptions::blend` in effect: FH_V1 needs the fast render, video mode keeps soft.
+    #[serde(default = "soft")]
+    pub blend: crate::Blend,
+    /// FH_Pin runs: `SessionOptions::pin` in realtime with the fast render, on a stage with the residual head.
+    #[serde(default)]
+    pub pin: bool,
+    /// FH_Contrail bends the path of the in-betweens: `SessionOptions::contrail` in realtime, with a model that has a
+    /// plane of phases.
+    #[serde(default)]
+    pub contrail: bool,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn soft() -> crate::Blend {
+    crate::Blend::Soft
 }
 
 /// What the auto settings (`precise_motion`, `k`) need until the warm-up has timed the pair: the cheaper stages to
@@ -315,7 +329,7 @@ impl Stream {
     /// The Stream of `model` on `engine` with the session options (ARCHITECTURE.md) (the mode fields come from `opts`).
     pub fn open(engine: &Engine, model: &Model, session: &SessionOptions, opts: &StreamOptions) -> Result<Stream> {
         session.validate()?;
-        let mut tiers: VecDeque<TexOptions> = session.tiers().into();
+        let mut tiers: VecDeque<TexOptions> = session.model_tiers(model.blob()).into();
         // cadence smoothing renders at full resolution, where the protection stays per pixel: the stage that only
         // halves it would cost the same as the one before
         if opts.cadence {
@@ -617,6 +631,11 @@ impl Stream {
     fn generate_ex(&mut self, gpu: &Gpu, t: f32, out: usize, timed: bool) -> Result<(Generated, Option<TimedRun>)> {
         // a held interval the cadence does not re-time would only generate copies of the frame the host already has
         let copy = t > 0.0 && self.opts.mode == Mode::Video && self.interval_is_held() && self.gen.retime(t).is_none();
+        let cam = self.middle_camera(gpu, t);
+        self.gen.set_camera(cam);
+        if let Some(w) = &self.warp {
+            self.gen.set_contrail_gate(gpu, w.report().on);
+        }
         let (written, run) = if copy {
             (false, None)
         } else if timed {
@@ -637,6 +656,21 @@ impl Stream {
         } else {
             self.counters.source_enough += 1;
             Ok((Generated::SourceIsEnough, run))
+        }
+    }
+
+    /// `WarpOptions::middles`: the fast render's camera correction for phase `t` of the current interval, zeros when
+    /// there is none.
+    fn middle_camera(&mut self, gpu: &Gpu, t: f32) -> [f32; 4] {
+        if t <= 0.0 || self.opts.mode != Mode::Realtime {
+            return [0.0; 4];
+        }
+        let (Some(i), Some(w)) = (self.interval, self.warp.as_mut().filter(|w| w.options().middles)) else {
+            return [0.0; 4];
+        };
+        match w.decide_middle(gpu, i.start_pts, i.end_pts, t as f64) {
+            Some(((cx, cy), (gx, gy))) => [cx as f32, cy as f32, gx as f32, gy as f32],
+            None => [0.0; 4],
         }
     }
 
@@ -699,20 +733,26 @@ impl Stream {
         Ok(self.gen.last_source_frame_steps(gpu, out))
     }
 
-    /// The budget `precise_settle` holds the time of `precise_probe`'s pair to, 0 when nothing is left to settle.
+    /// The budget `precise_settle` holds the time of `precise_probe`'s pair to, 0 when nothing is left to settle; on
+    /// the full precise stage only `PRECISE_FULL_BUDGET_SHARE` of `precise_budget_ms`.
     pub fn probe_budget_ms(&self) -> f64 {
-        self.auto_tiers.as_ref().map_or(0.0, |a| a.budget_ms)
+        let o = &self.gen.opts;
+        let full = o.precise && crate::options::precise_full_internal(o.w, o.h) == Some((o.iw, o.ih));
+        let share = if full { crate::options::PRECISE_FULL_BUDGET_SHARE } else { 1.0 };
+        self.auto_tiers.as_ref().map_or(0.0, |a| a.budget_ms * share)
     }
 
     /// Settles the auto settings with the GPU time of the pair, `ms` (NaN when the device cannot measure). Within the
-    /// budget the stage stays. Over it, the next cheaper stage is built and timed again (`precise_probe` has its pair):
-    /// precise motion with two refinements after three, then the plain stage with two passes and with one. The cheapest
-    /// stage stays untimed, and a device that cannot measure goes there at once.
+    /// budget (`probe_budget_ms`) the stage stays. Over it, the next cheaper stage of `SessionOptions::tiers` is built
+    /// and timed again (`precise_probe` has its pair): precise motion on the 800-line rung after the frame's own size,
+    /// with two refinements after three, then the plain stage with two passes and with one, and the leaner ones after.
+    /// The cheapest stage stays untimed, and a device that cannot measure goes there at once.
     pub fn precise_settle(&mut self, gpu: &Gpu, ms: f64) -> Result<()> {
+        let budget = self.probe_budget_ms();
         let Some(mut auto) = self.auto_tiers.take() else { return Ok(()) };
         self.precise_pair_ms = Some(ms);
         // NaN does not fit either
-        if ms <= auto.budget_ms {
+        if ms <= budget {
             self.reset();
             return Ok(());
         }
@@ -883,6 +923,9 @@ impl Stream {
             } else {
                 1
             },
+            blend: self.gen.sess[0].blend(),
+            pin: self.gen.sess[0].net.pin,
+            contrail: self.gen.sess[0].contrail_bends(),
         }
     }
 }

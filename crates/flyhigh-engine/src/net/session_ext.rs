@@ -28,6 +28,8 @@ pub struct SessionExt {
     pub render: Tensor,
     pub t_deps: Vec<PhaseDep>,
     pub cur_t: std::cell::Cell<f32>,
+    /// The fast render's camera correction of the next frame (`GenTex::set_camera`).
+    pub camera: std::cell::Cell<[f32; 4]>,
     pub env: HashMap<String, Tensor>,
     pub net: NetOpts,
     in_steps: std::cell::RefCell<HashMap<(usize, bool), Step>>, // (slot, is B) -> tex_in step
@@ -39,8 +41,12 @@ pub struct SessionExt {
     fast_steps: std::cell::RefCell<FastRenderCache>, // (slot A, slot B, out) -> render_tex
     age_steps: std::cell::RefCell<HashMap<(usize, usize), Step>>, // fast render + static: (slot A, slot B) -> age pass
     change_steps: std::cell::RefCell<HashMap<(usize, usize), Step>>, // the same -> keep_static_change_tex
+    pin_steps: std::cell::RefCell<HashMap<(usize, usize), Step>>, // the same -> pin_stats
+    photo_steps: std::cell::RefCell<HashMap<(usize, usize), Step>>, // the same -> photo_stats
     tile_change: std::cell::RefCell<Option<TileChange>>,
     carry: Option<CarriedPair>,
+    contrail: Option<(Step, Step)>,
+    contrail_gate: Option<Rc<std::cell::Cell<bool>>>,
     maps: Option<(wgpu::Texture, wgpu::TextureView)>,
     tile_step: std::cell::RefCell<Option<Step>>,
     mask_step: std::cell::RefCell<Option<Step>>,
@@ -77,6 +83,11 @@ struct RenderTexParams {
     sw: u32,
     sh: u32,
     swp: u32,
+    t: f32,
+    cam: [f32; 4],
+    _a: u32,
+    _b: u32,
+    _c: u32,
 }
 impl SessionExt {
     #[allow(clippy::too_many_arguments)]
@@ -165,6 +176,7 @@ impl SessionExt {
             render,
             t_deps,
             cur_t: std::cell::Cell::new(0.5),
+            camera: std::cell::Cell::new([0.0; 4]),
             env,
             net: *net,
             in_steps: Default::default(),
@@ -176,8 +188,12 @@ impl SessionExt {
             fast_steps: Default::default(),
             age_steps: Default::default(),
             change_steps: Default::default(),
+            pin_steps: Default::default(),
+            photo_steps: Default::default(),
             tile_change: Default::default(),
             carry: resources.carry.take(),
+            contrail: resources.contrail.take(),
+            contrail_gate: resources.contrail_gate.take(),
             maps: resources.maps.take(),
             tile_step: Default::default(),
             mask_step: Default::default(),
@@ -234,6 +250,7 @@ impl SessionExt {
             let (ftq, vtq) = (&self.env["fast:ftq"], &self.env["fast:vtq"]);
             let maps = &self.maps.as_ref().expect("fast render builds the maps texture").1;
             let age = self.env.get("fast:age");
+            let photo = self.env.get("fast:photo");
             let p = RenderTexParams {
                 w: self.w,
                 h: self.h,
@@ -252,13 +269,19 @@ impl SessionExt {
                 sb: 1.0,
                 sr: 1.0,
                 cubic: self.net.cubic as u32,
-                decisive: self.net.render_flags(),
+                // bit 8: render_tex.wgsl reads the pair's change of light
+                decisive: self.net.render_flags() | (photo.is_some() as u32) << 8,
                 tw: self.env.get("fast:tiles").map_or(0, |t| t.w),
                 mw: self.env.get("fast:smask").map_or(0, |t| t.w),
                 ss: age.map_or(0, |t| (self.wp / t.w).trailing_zeros()),
                 sw: age.map_or(0, |t| self.w.div_ceil(self.wp / t.w)),
                 sh: age.map_or(0, |t| self.h.div_ceil(self.wp / t.w)),
                 swp: age.map_or(0, |t| t.w),
+                t: 0.5,
+                cam: [0.0; 4],
+                _a: 0,
+                _b: 0,
+                _c: 0,
             };
             let pb = gpu.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("fh_render_tex_params"),
@@ -268,6 +291,7 @@ impl SessionExt {
             let age_buf = age.map_or(&gpu.zero, |t| &t.buf);
             let tiles = self.env.get("fast:tiles").map_or(&gpu.zero, |t| &t.buf);
             let smask = self.env.get("fast:smask").map_or(&gpu.zero, |t| &t.buf);
+            let pin = self.env.get("fast:pin").map_or(&gpu.zero, |t| &t.buf);
             let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("fh_render_tex"),
                 layout: &gpu.pipeline("render_tex").get_bind_group_layout(0),
@@ -281,6 +305,8 @@ impl SessionExt {
                     wgpu::BindGroupEntry { binding: 8, resource: pb.binding() },
                     wgpu::BindGroupEntry { binding: 9, resource: tiles.binding() },
                     wgpu::BindGroupEntry { binding: 10, resource: smask.binding() },
+                    wgpu::BindGroupEntry { binding: 11, resource: pin.binding() },
+                    wgpu::BindGroupEntry { binding: 12, resource: photo.map_or(&gpu.zero, |t| &t.buf).binding() },
                 ],
             });
             let m = meta(
@@ -294,9 +320,11 @@ impl SessionExt {
                     Binding::Params,
                     Binding::Buffer(tiles.size()),
                     Binding::Buffer(smask.size()),
+                    Binding::Buffer(pin.size()),
+                    Binding::Buffer(photo.map_or(&gpu.zero, |t| &t.buf).size()),
                 ],
                 bytemuck::bytes_of(&p),
-                [&**age_buf, &**tiles, &**smask, &pb],
+                [&**age_buf, &**tiles, &**smask, &**pin, &**photo.map_or(&gpu.zero, |t| &t.buf), &pb],
                 None,
             );
             (Step::Compute { pipe: "render_tex", bg, groups: workgroups_2d(self.w, self.h, 1), meta: m }, pb, p)
@@ -305,10 +333,14 @@ impl SessionExt {
             Some(t) => (2.0 * t, 2.0 * (1.0 - t), 1.0 - (2.0 * t - 1.0).abs()),
             None => (1.0, 1.0, 1.0),
         };
-        if (step.2.sa, step.2.sb, step.2.sr) != (sa, sb, sr) {
+        let tt = linear_t.unwrap_or(self.cur_t.get());
+        let cam = self.camera.get();
+        if (step.2.sa, step.2.sb, step.2.sr, step.2.t, step.2.cam) != (sa, sb, sr, tt, cam) {
             step.2.sa = sa;
             step.2.sb = sb;
             step.2.sr = sr;
+            step.2.t = tt;
+            step.2.cam = cam;
             gpu.queue.write_buffer(step.1.raw(), step.1.offset(), bytemuck::bytes_of(&step.2));
         }
         clone_step(&step.0)
@@ -354,6 +386,8 @@ impl SessionExt {
         self.fast_steps.borrow_mut().clear();
         self.age_steps.borrow_mut().clear();
         self.change_steps.borrow_mut().clear();
+        self.pin_steps.borrow_mut().clear();
+        self.photo_steps.borrow_mut().clear();
     }
     fn tex_in_cached(&self, gpu: &Gpu, slot: usize, view: &wgpu::TextureView, is_b: bool) -> Step {
         let mut c = self.in_steps.borrow_mut();
@@ -463,6 +497,20 @@ impl SessionExt {
     ) -> Vec<Step> {
         self.pair_steps_from(gpu, a, b, false)
     }
+    /// The pair stage of the pair this session ran last, again (for its GPU time): FH_Contrail's state stays as that
+    /// pair left it, where a first pair's step would clear it and the pair's frames would lose the bend.
+    pub fn pair_rerun_steps(
+        &self,
+        gpu: &Gpu,
+        a: (usize, &wgpu::TextureView),
+        b: (usize, &wgpu::TextureView),
+    ) -> Vec<Step> {
+        let mut s = self.pair_steps_from(gpu, a, b, false);
+        if self.contrail.is_some() {
+            s.remove(0);
+        }
+        s
+    }
     /// The pair stage; `carried`: frame A is the frame B of the pair this session ran last, its texture unchanged
     /// since, so what the encoder made of it then is taken over instead of computed again (the same values).
     pub fn pair_steps_from(
@@ -473,11 +521,17 @@ impl SessionExt {
         carried: bool,
     ) -> Vec<Step> {
         let mut s = Vec::with_capacity(self.plan_pair.len() + 8);
+        // before anything of this pair writes: the motion the last pair left is this pair's previous one
+        if let Some((save, fresh)) = &self.contrail {
+            s.push(clone_step(if carried { save } else { fresh }));
+        }
         if let Some(c) = self.carry.as_ref().filter(|_| carried) {
             // the copies go first: they read frame B's buffers before this pair writes them
             s.extend(c.copies.iter().map(clone_step));
             s.extend(self.tex_down_cached(gpu, b.0, b.1, true));
             self.age_step(gpu, a, b, &mut s);
+            self.pin_step(gpu, a, b, &mut s);
+            self.photo_step(gpu, a, b, &mut s);
             let keep = |i: usize| !c.skip.get(i).copied().unwrap_or(false);
             s.extend(self.plan_pair.iter().enumerate().filter(|(i, _)| keep(*i)).map(|(_, st)| clone_step(st)));
             return s;
@@ -491,6 +545,8 @@ impl SessionExt {
                 s.push(self.tex_in_cached(gpu, b.0, b.1, true));
             }
             self.age_step(gpu, a, b, &mut s);
+            self.pin_step(gpu, a, b, &mut s);
+            self.photo_step(gpu, a, b, &mut s);
             s.extend(self.plan_pair.iter().map(clone_step));
             return s;
         }
@@ -531,6 +587,65 @@ impl SessionExt {
     /// Whether `pair_steps_from` has a shorter plan for a carried frame A.
     pub fn carries(&self) -> bool {
         self.carry.is_some()
+    }
+    fn pin_step(&self, gpu: &Gpu, a: (usize, &wgpu::TextureView), b: (usize, &wgpu::TextureView), s: &mut Vec<Step>) {
+        let Some(pin) = self.env.get("fast:pin") else { return };
+        // 16 x 16 pixels a workgroup (pin_stats.wgsl)
+        let groups = (self.w.div_ceil(16), self.h.div_ceil(16), 1);
+        s.push(self.pair_pass(gpu, "pin_stats", &self.pin_steps, a, b, &pin.buf, groups));
+    }
+    fn photo_step(&self, gpu: &Gpu, a: (usize, &wgpu::TextureView), b: (usize, &wgpu::TextureView), s: &mut Vec<Step>) {
+        let Some(photo) = self.env.get("fast:photo") else { return };
+        s.push(self.pair_pass(gpu, "photo_stats", &self.photo_steps, a, b, &photo.buf, (1, 1, 1)));
+    }
+    /// A pass over the pair's source frames into `out`, its parameters the frame size, cached by the pair's slots.
+    #[allow(clippy::too_many_arguments)]
+    fn pair_pass(
+        &self,
+        gpu: &Gpu,
+        pipe: &'static str,
+        cache: &std::cell::RefCell<HashMap<(usize, usize), Step>>,
+        a: (usize, &wgpu::TextureView),
+        b: (usize, &wgpu::TextureView),
+        out: &Buffer,
+        groups: (u32, u32, u32),
+    ) -> Step {
+        let mut c = cache.borrow_mut();
+        let step = c.entry((a.0, b.0)).or_insert_with(|| {
+            let p = [self.w, self.h, 0, 0];
+            let pb = gpu.buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("fh_pair_pass_params"),
+                contents: bytemuck::cast_slice(&p),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &gpu.pipeline(pipe).get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(a.1) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(b.1) },
+                    wgpu::BindGroupEntry { binding: 2, resource: out.binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: pb.binding() },
+                ],
+            });
+            Step::Compute {
+                pipe,
+                bg,
+                groups,
+                meta: meta(
+                    vec![
+                        Binding::Texture(self.w, self.h),
+                        Binding::Texture(self.w, self.h),
+                        Binding::Buffer(out.size()),
+                        Binding::Params,
+                    ],
+                    bytemuck::cast_slice(&p),
+                    [out, &pb],
+                    None,
+                ),
+            }
+        });
+        clone_step(step)
     }
     fn age_step(&self, gpu: &Gpu, a: (usize, &wgpu::TextureView), b: (usize, &wgpu::TextureView), s: &mut Vec<Step>) {
         let Some(age) = self.env.get("fast:age") else { return };
@@ -688,6 +803,30 @@ impl SessionExt {
         let mut s: Vec<Step> = self.plan_mid.iter().map(clone_step).collect();
         s.push(self.tex_out_cached(gpu, slot, out));
         s
+    }
+
+    /// `SessionOptions::blend` as the render applies it.
+    pub fn blend(&self) -> crate::Blend {
+        match (self.net.decisive, self.net.coherent) {
+            (true, true) => crate::Blend::FhV1,
+            (true, false) => crate::Blend::Decisive,
+            _ => crate::Blend::Soft,
+        }
+    }
+
+    /// FH_Contrail bends the path of the in-betweens.
+    pub fn contrail_bends(&self) -> bool {
+        self.contrail.is_some()
+    }
+
+    /// FH_Contrail learned under `Contrail::Mouse`: `on` while the host's mouse drives the camera, which fades the bend
+    /// out on large moves; it applies from the next run of the t-dependent network.
+    pub fn set_contrail_gate(&self, gpu: &Gpu, on: bool) {
+        let Some(g) = &self.contrail_gate else { return };
+        if g.get() != on {
+            g.set(on);
+            set_t(gpu, &self.t_deps, self.cur_t.get());
+        }
     }
     pub fn set_t(&self, gpu: &Gpu, t: f32) {
         if t != self.cur_t.get() {

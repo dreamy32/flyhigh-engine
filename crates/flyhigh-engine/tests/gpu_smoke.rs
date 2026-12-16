@@ -1,12 +1,17 @@
 // on a device without shader-f16 the tests print why and pass, so a CI runner without a usable GPU stays green
 use flyhigh_engine::api::{Engine, Generator, Mode, Options};
+use flyhigh_engine::Blend;
 use std::path::PathBuf;
 
 const W: u32 = 256;
 const H: u32 = 192;
 
 fn engine() -> Option<Engine> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("models");
+    engine_in("")
+}
+
+fn engine_in(model: &str) -> Option<Engine> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("models").join(model);
     match Engine::load(&dir) {
         Ok(e) => Some(e),
         Err(e) if format!("{e:#}").contains("shader-f16") || format!("{e:#}").contains("adapter") => {
@@ -562,5 +567,320 @@ fn keep_static_for_one_frame_leaves_motion_alone() {
         };
         let d = mae(&run(true), &run(false));
         assert!(d < 0.05, "fast render {fast}: protection on a pan moved the picture by MAE {d:.3}");
+    }
+}
+
+#[test]
+#[ignore]
+fn the_coherent_pick_decides_regions_not_pixels() {
+    use flyhigh_engine::Tensor;
+    let Some(e) = engine() else { return };
+    let gpu = &e.gpu;
+    let (h, w) = (24u32, 96u32);
+    let n = (h * w) as usize;
+    let mut vis = vec![0f32; 3 * n];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            // logits of A, B, both; the left third leans to A, the right third to B, the middle is even
+            let lean = if x < 32 {
+                0.6
+            } else if x >= 64 {
+                -0.6
+            } else {
+                0.0
+            };
+            let flip = if (x + y) % 2 == 0 { 1.5 } else { -1.5 };
+            vis[i] = lean + flip;
+            vis[n + i] = -lean - flip;
+            vis[2 * n + i] = -4.0;
+        }
+    }
+    // one map cell per 4 frame pixels: a radius of 8 cells
+    let t = Tensor { buf: gpu.buf(&vis), c: 3, h, w, c0: 0, scale: 1.0 };
+    let (pick, steps) = gpu.coherent_pick(&t, 4 * w);
+    gpu.replay(&steps);
+    gpu.wait();
+    let p = gpu.readback(&pick, n);
+    let at = |x: u32| (0..h).map(|y| p[(y * w + x) as usize]).sum::<f32>() / h as f32;
+    let (left, mid, right) = (at(12), at(48), at(84));
+    eprintln!("weight of A: left {left:.3}, middle {mid:.3}, right {right:.3}");
+    assert!(left > 0.99 && right < 0.01, "the leaning regions pick one source");
+    assert!((mid - 0.5).abs() < 0.1, "an even vote mixes");
+    // a middle row: at the top and bottom the clamped box repeats the edge row and breaks the checkerboard's balance
+    let row: Vec<f32> = (0..w).map(|x| p[(h / 2 * w + x) as usize]).collect();
+    let jumps = row.windows(2).filter(|v| (v[1] - v[0]).abs() > 0.2).count();
+    assert_eq!(jumps, 0, "no pixel-to-pixel switching: {row:?}");
+}
+
+// FH_Contrail: a point that stood still across the previous pair and moves d across this one has accelerated from
+// rest, so at the middle it has covered 3/8 of d (t + (t^2 - t) / 2); at a steady speed it sits at the middle, and
+// without a previous pair (a cut) the plane stays the phase
+#[test]
+#[ignore]
+fn contrail_puts_an_accelerating_point_behind_the_middle() {
+    use flyhigh_engine::Tensor;
+    let Some(e) = engine() else { return };
+    let gpu = &e.gpu;
+    let (h, w) = (12u32, 20u32);
+    let n = (h * w) as usize;
+    let motion = |fa: f32, fb: f32| -> Tensor {
+        let mut v = vec![0f32; 4 * n];
+        v[..n].fill(fa);
+        v[2 * n..3 * n].fill(fb);
+        Tensor { buf: gpu.buf(&v), c: 4, h, w, c0: 0, scale: 1.0 }
+    };
+    let cur = motion(-4.0, 4.0);
+    let plane = |prev: &Tensor, valid: bool| -> f32 {
+        let state = gpu.contrail_state(prev);
+        let save = gpu.contrail_save(prev, &state, valid);
+        let (tau, steps, _) = gpu.contrail_tau(&cur, &state, 1.0, 0.5);
+        gpu.replay(&[save]);
+        gpu.replay(&steps);
+        gpu.wait();
+        let v = gpu.readback(&tau.buf, n);
+        v[(h / 2 * w + w / 2) as usize]
+    };
+    let from_rest = plane(&motion(0.0, 0.0), true);
+    let steady = plane(&cur, true);
+    let after_cut = plane(&motion(0.0, 0.0), false);
+    eprintln!("tau: from rest {from_rest:.4}, steady {steady:.4}, after a cut {after_cut:.4}");
+    assert!((from_rest - 0.375).abs() < 0.01);
+    assert!((steady - 0.5).abs() < 0.01);
+    assert!((after_cut - 0.5).abs() < 1e-3);
+}
+
+#[test]
+#[ignore]
+fn contrail_feats_carry_the_network_layout_and_the_plane_reads_a_view() {
+    use flyhigh_engine::Tensor;
+    let Some(e) = engine() else { return };
+    let gpu = &e.gpu;
+    let (h, w) = (12u32, 20u32);
+    let n = (h * w) as usize;
+    let motion = |fa: f32, fb: f32| -> Tensor {
+        let mut v = vec![0f32; 4 * n];
+        v[..n].fill(fa);
+        v[2 * n..3 * n].fill(fb);
+        Tensor { buf: gpu.buf(&v), c: 4, h, w, c0: 0, scale: 1.0 }
+    };
+    let cur = motion(-4.0, 4.0);
+    let centre = (h / 2 * w + w / 2) as usize;
+    let feats = |valid: bool| -> (Vec<f32>, f32) {
+        let prev = motion(0.0, 0.0);
+        let state = gpu.contrail_state(&prev);
+        let save = gpu.contrail_save(&prev, &state, valid);
+        let (f, steps) = gpu.contrail_feats(&cur, &state, 1.0, 800);
+        let k = Tensor { c: 1, c0: 8, scale: 4.0, ..f.clone() };
+        let (tau, plane, _) = gpu.contrail_plane(&k, 0.5);
+        gpu.replay(&[save]);
+        gpu.replay(&steps);
+        gpu.replay(&plane);
+        gpu.wait();
+        let v = gpu.readback(&f.buf, 12 * n);
+        ((0..12).map(|c| v[c * n + centre]).collect(), gpu.readback(&tau.buf, n)[centre])
+    };
+    let l9 = 9f32.ln();
+    let (from_rest, tau) = feats(true);
+    let want = [-0.25, 0.0, 0.25, 0.0, 0.0, 0.0, 0.5, 0.0, 0.25, 1.0, l9, 0.0];
+    eprintln!("from rest {from_rest:?}, plane {tau:.4}");
+    assert!(from_rest.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01));
+    assert!((tau - 0.375).abs() < 0.01);
+    let (after_cut, tau) = feats(false);
+    let want = [-0.25, 0.0, 0.25, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, l9, l9];
+    assert!(after_cut.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01));
+    assert!((tau - 0.5).abs() < 1e-3);
+}
+
+#[test]
+#[ignore]
+fn the_learned_bend_fades_out_on_a_flick() {
+    use flyhigh_engine::Tensor;
+    let Some(e) = engine() else { return };
+    let gpu = &e.gpu;
+    let (h, w) = (12u32, 20u32);
+    let n = (h * w) as usize;
+    let k = Tensor { buf: gpu.buf(&vec![1f32; n]), c: 1, h, w, c0: 0, scale: 1.0 };
+    let bend = |half: f32| -> f32 {
+        let mut v = vec![0f32; 4 * n];
+        v[..n].fill(-half);
+        v[2 * n..3 * n].fill(half);
+        let flow = Tensor { buf: gpu.buf(&v), c: 4, h, w, c0: 0, scale: 1.0 };
+        let (tau, steps, _) = gpu.contrail_plane_gated(&k, &flow, 12.0, 24.0, 0.5);
+        gpu.replay(&steps);
+        gpu.wait();
+        gpu.readback(&tau.buf, n)[(h / 2 * w + w / 2) as usize]
+    };
+    let (moderate, between, flick) = (bend(4.0), bend(9.0), bend(20.0));
+    eprintln!("plane: 8 px {moderate:.4}, 18 px {between:.4}, 40 px {flick:.4}");
+    assert!((moderate - 0.375).abs() < 0.01);
+    assert!((between - 0.4375).abs() < 0.01);
+    assert!((flick - 0.5).abs() < 1e-3);
+}
+
+#[test]
+#[ignore]
+fn push_at_the_middle_matches_an_even_push() {
+    let Some(e) = engine() else { return };
+    let (f0, f1) = (frame(0.0), frame(8.0));
+    let mut g = Generator::new(&e, Options::new(W, H)).unwrap();
+    assert_eq!(g.push_at(&e, &f0, &[0.5]).unwrap().len(), 1, "no in-between before a pair");
+    let out = g.push_at(&e, &f1, &[0.3, 0.5, 0.8]).unwrap();
+    let order: Vec<_> = out.iter().map(|f| (f.phase, f.real)).collect();
+    assert_eq!(order, [(0.3, false), (0.5, false), (0.8, false), (0.0, true)]);
+    let mut even = Generator::new(&e, Options::new(W, H)).unwrap();
+    even.push(&e, &f0, 2).unwrap();
+    assert!(even.push(&e, &f1, 2).unwrap()[0].rgba == out[1].rgba, "the middle push draws");
+    assert!(g.push_at(&e, &f0, &[1.0]).is_err(), "a phase outside (0, 1)");
+}
+
+// a patch that changes in place: the warped sources disagree there
+#[test]
+#[ignore]
+fn fh_v1_takes_the_nearer_source_off_the_middle() {
+    let Some(e) = engine() else { return };
+    let f0 = frame(0.0);
+    let patch = |i: usize| {
+        let (x, y) = ((i / 4) as u32 % W, (i / 4) as u32 / W);
+        (W / 4..W / 2).contains(&x) && (H / 4..H / 2).contains(&y)
+    };
+    let f1: Vec<u8> = f0.iter().enumerate().map(|(i, &v)| if patch(i) && i % 4 != 3 { 255 - v } else { v }).collect();
+    let inside = |f: &[u8]| f.iter().enumerate().filter(|(i, _)| patch(*i)).map(|(_, &v)| v).collect::<Vec<_>>();
+    let run = |blend: Blend| fast_x4(&e, &f0, &f1, blend);
+    let gap = mae(&inside(&f0), &inside(&f1));
+    for (name, blend) in [("soft", Blend::Soft), ("fh_v1", Blend::FhV1)] {
+        let f = run(blend);
+        eprintln!(
+            "{name}: t = 1/4 {:.3} of the sources' gap from A, t = 3/4 {:.3} from B",
+            mae(&inside(&f[0]), &inside(&f0)) / gap,
+            mae(&inside(&f[2]), &inside(&f1)) / gap
+        );
+    }
+    let v1 = run(Blend::FhV1);
+    assert!(mae(&inside(&v1[0]), &inside(&f0)) < 0.1 * gap, "a quarter after A, A");
+    assert!(mae(&inside(&v1[2]), &inside(&f1)) < 0.1 * gap, "a quarter before B, B");
+}
+
+fn fast_x4(e: &Engine, f0: &[u8], f1: &[u8], blend: Blend) -> Vec<Vec<u8>> {
+    let mut o = Options::new(W, H);
+    o.internal = Some((W / 2, H / 2));
+    o.keep_static = false;
+    o.fast_render = true;
+    o.linear_t = true;
+    o.blend = blend;
+    let mut g = Generator::new(e, o).unwrap();
+    g.push(e, f0, 4).unwrap();
+    g.push(e, f1, 4).unwrap().into_iter().filter(|f| !f.real).map(|f| f.rgba).collect()
+}
+
+// a fade is a change of light, not two pictures to choose between
+#[test]
+#[ignore]
+fn fh_v1_follows_a_fade() {
+    let Some(e) = engine() else { return };
+    let light = |f: &[u8], k: f32, add: f32| -> Vec<u8> {
+        f.iter().enumerate().map(|(i, &v)| if i % 4 == 3 { v } else { (v as f32 * k + add).round() as u8 }).collect()
+    };
+    // a 12 px pan that halves the light (the truth at t moves 12 t and dims linearly), and a still picture from black
+    let pan = (frame(0.0), light(&frame(12.0), 0.5, 10.0));
+    let black: Vec<u8> = pan.0.iter().enumerate().map(|(i, _)| if i % 4 == 3 { 255 } else { 0 }).collect();
+    let cases = [
+        (
+            "a fade over a pan",
+            (pan.0.clone(), pan.1),
+            Box::new(|t: f32| light(&frame(12.0 * t), 1.0 - 0.5 * t, 10.0 * t)) as Box<dyn Fn(f32) -> Vec<u8>>,
+        ),
+        ("a fade from black", (black, frame(0.0)), Box::new(|t: f32| light(&frame(0.0), t, 0.0))),
+    ];
+    for (name, (a, b), truth) in cases {
+        let (soft, v1) = (fast_x4(&e, &a, &b, Blend::Soft), fast_x4(&e, &a, &b, Blend::FhV1));
+        for (i, t) in [0.25f32, 0.5, 0.75].into_iter().enumerate() {
+            let (es, ev) = (mae(&soft[i], &truth(t)), mae(&v1[i], &truth(t)));
+            eprintln!("{name}, t {t}: MAE to the truth soft {es:.2}, fh_v1 {ev:.2}");
+            assert!(ev <= es * 1.1 + 0.3, "{name}, t {t}: FH_V1 {ev:.2} against soft {es:.2}");
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn push_at_generates_the_phases_in_the_order_given() {
+    let Some(e) = engine_in("flyhighfg2") else { return };
+    let mut o = Options::new(W, H);
+    o.internal = Some((W / 2, H / 2));
+    o.fast_render = true;
+    o.linear_t = true;
+    let mut g = Generator::new(&e, o).unwrap();
+    g.push(&e, &frame(0.0), 2).unwrap();
+    assert!(g.push_at(&e, &frame(8.0), &[0.0]).is_err(), "a phase on a source frame is refused");
+    let out = g.push_at(&e, &frame(8.0), &[0.75, 0.25]).unwrap();
+    let phases: Vec<_> = out.iter().map(|f| (f.phase, f.real)).collect();
+    assert_eq!(phases, [(0.75, false), (0.25, false), (0.0, true)], "the source frame last");
+    for f in out.iter().filter(|f| !f.real) {
+        let to_truth = mae(&f.rgba, &frame(8.0 * f.phase));
+        assert!(to_truth < mae(&f.rgba, &frame(0.0)) && to_truth < mae(&f.rgba, &frame(8.0)), "t {}", f.phase);
+    }
+}
+
+fn middle_of_a_start(e: &Engine, o: &Options) -> Vec<u8> {
+    let mut g = Generator::new(e, o.clone()).unwrap();
+    g.push(e, &frame(0.0), 2).unwrap();
+    g.push(e, &frame(0.0), 2).unwrap();
+    let out = g.push(e, &frame(16.0), 2).unwrap();
+    out.into_iter().find(|f| !f.real).unwrap().rgba
+}
+
+// a Generator has no camera warp, so the mouse gate never turns on and the learned bend acts at any motion
+#[test]
+#[ignore]
+fn the_mouse_gate_stays_off_without_a_camera_warp() {
+    use flyhigh_engine::Contrail;
+    let Some(e) = engine_in("flyhighfg2") else { return };
+    let mut o = Options::new(W, H);
+    o.internal = Some((W / 2, H / 2));
+    o.fast_render = true;
+    o.linear_t = true;
+    let mid = |contrail| middle_of_a_start(&e, &Options { contrail, ..o.clone() });
+    let (on, mouse, off) = (mid(Contrail::On), mid(Contrail::Mouse), mid(Contrail::Off));
+    let (to_mouse, to_off) = (mae(&on, &mouse), mae(&on, &off));
+    eprintln!("on vs mouse {to_mouse:.3}, on vs off {to_off:.3}");
+    assert!(to_off > 0.3, "the bend shows on a start from still");
+    assert!(to_mouse < 0.05);
+}
+
+#[test]
+#[ignore]
+fn k_auto_runs_the_passes_the_model_asks_for() {
+    let Some(e) = engine_in("flyhighfg2s") else { return };
+    let mut o = Options::new(W, H);
+    o.internal = Some((W / 2, H / 2));
+    o.fast_render = true;
+    o.linear_t = true;
+    let auto = middle_of_a_start(&e, &o);
+    assert!(auto == middle_of_a_start(&e, &Options { k: 1, ..o.clone() }), "default_K 1");
+    assert!(auto != middle_of_a_start(&e, &Options { k: 2, ..o.clone() }));
+    assert!(Generator::new(&e, Options { k: 3, ..o }).is_err(), "k 3 is outside K_range 1..=2");
+}
+
+// the fast render with linear_t and the realtime defaults, FH_V1, FH_Pin and FH_Contrail (learned in FlyHighFG2)
+#[test]
+#[ignore]
+fn flyhighfg2_in_betweens_land_at_their_phases() {
+    for model in ["flyhighfg2", "flyhighfg2s"] {
+        let Some(e) = engine_in(model) else { return };
+        let mut o = Options::new(W, H);
+        o.internal = Some((W / 2, H / 2));
+        o.fast_render = true;
+        o.linear_t = true;
+        let mut g = Generator::new(&e, o).unwrap();
+        g.push(&e, &frame(0.0), 4).unwrap();
+        let out = g.push(&e, &frame(8.0), 4).unwrap();
+        assert_eq!(out.len(), 4);
+        for (i, f) in out.iter().filter(|f| !f.real).enumerate() {
+            let truth = frame(2.0 * (i + 1) as f32);
+            let (to_truth, to_f0, to_f1) = (mae(&f.rgba, &truth), mae(&f.rgba, &frame(0.0)), mae(&f.rgba, &frame(8.0)));
+            eprintln!("{model}, t {:.2}: MAE to the truth {to_truth:.2}, to f0 {to_f0:.2}, to f1 {to_f1:.2}", f.phase);
+            assert!(to_truth < to_f0 && to_truth < to_f1 && to_truth < 6.0, "{model}");
+        }
     }
 }

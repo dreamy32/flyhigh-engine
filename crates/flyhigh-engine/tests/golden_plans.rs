@@ -16,6 +16,12 @@ struct Cfg {
     linear: bool,
     /// static protection on 2 x 2 cells
     cell2: bool,
+    /// the model's directory under `models/` ("" = FlyHighFG)
+    model: &'static str,
+    /// the realtime defaults for games: FH_V1, FH_Pin and FH_Contrail with its mouse gate
+    game: bool,
+    /// precise motion with this many refinements on the lifted level (0 = off)
+    precise: u32,
 }
 const RT: Cfg = Cfg {
     name: "",
@@ -28,8 +34,12 @@ const RT: Cfg = Cfg {
     fast: false,
     linear: false,
     cell2: false,
+    model: "",
+    game: false,
+    precise: 0,
 };
-const CONFIGS: [Cfg; 10] = [
+const GAME: Cfg = Cfg { repair: 0, keep_static: true, fast: true, linear: true, game: true, ..RT };
+const CONFIGS: [Cfg; 14] = [
     Cfg { name: "rt-720p-default", ..RT },
     Cfg { name: "rt-720p-repair0", repair: 0, ..RT },
     Cfg { name: "rt-720p-repair2", repair: 2, ..RT },
@@ -59,6 +69,20 @@ const CONFIGS: [Cfg; 10] = [
         linear: true,
         ..RT
     },
+    // FlyHighFG2: global matching, the four-class render, FH_Contrail's learned bend, FH_V1's pick and FH_Pin
+    Cfg {
+        name: "fg2-1080p-precise-game",
+        w: 1920,
+        h: 1080,
+        internal: Some((1408, 800)),
+        model: "flyhighfg2",
+        precise: 2,
+        ..GAME
+    },
+    Cfg { name: "fg2-720p-game", model: "flyhighfg2", ..GAME },
+    // FlyHighFG2s: the computed bend
+    Cfg { name: "fg2s-1080p-game", w: 1920, h: 1080, model: "flyhighfg2s", ..GAME },
+    Cfg { name: "fg2s-720p-exact", repair: 0, model: "flyhighfg2s", ..RT },
 ];
 
 fn model_dir() -> PathBuf {
@@ -75,6 +99,12 @@ fn dump_ext(e: &Engine, c: &Cfg) -> String {
     net.keep_static = c.keep_static;
     net.fast_render = c.fast;
     net.static_half = c.cell2;
+    if c.game {
+        (net.decisive, net.coherent, net.pin, net.contrail, net.contrail_gate) = (true, true, true, true, true);
+    }
+    if c.precise > 0 {
+        (net.cascade, net.cascade_iters) = flyhigh_engine::options::cascade_for(true, c.precise);
+    }
     let mut s = SessionExt::new(&e.gpu, &e.blob, &e.ops, c.w, c.h, c.k, iw, ih, None, &net);
     s.add_input(&e.gpu);
     s.add_input(&e.gpu);
@@ -93,8 +123,17 @@ fn dump_ext(e: &Engine, c: &Cfg) -> String {
     } else {
         s.mid_steps_fast(&e.gpu, a, b, o)
     };
+    let mid = plan_dump(&mid);
+    // with linear_t the t-dependent network runs once a pair; the game configs show it
+    let network = if c.game && c.linear {
+        format!("# t-dependent network and a frame at t = 0.5\n{}", plan_dump(&s.mid_steps_fast(&e.gpu, a, b, o)))
+    } else {
+        String::new()
+    };
+    let model = if c.model.is_empty() { String::new() } else { format!(" model={}", c.model) };
+    let extra = format!("{model}{}{}", if c.game { " game" } else { "" }, if c.precise > 0 { " precise" } else { "" });
     format!(
-        "# {} {}x{} k={} internal={}x{} repair={} static={} fast={} linear={}{}\n# pair\n{}{}# mid\n{}",
+        "# {} {}x{} k={} internal={}x{} repair={} static={} fast={} linear={}{}{extra}\n# pair\n{}{}# mid\n{}{network}",
         c.name,
         c.w,
         c.h,
@@ -108,7 +147,7 @@ fn dump_ext(e: &Engine, c: &Cfg) -> String {
         if c.cell2 { " cell=2" } else { "" },
         plan_dump(&pair),
         carried,
-        plan_dump(&mid)
+        mid
     )
 }
 
@@ -178,8 +217,14 @@ fn plans_match_their_goldens() {
             continue;
         }
         eprintln!("class {class} on {}", e.gpu.name);
-        for c in &CONFIGS {
+        for c in CONFIGS.iter().filter(|c| c.model.is_empty()) {
             check(c.name, &class, &dump_ext(&e, c));
+        }
+        for model in ["flyhighfg2", "flyhighfg2s"] {
+            let e = Engine::load_with(&model_dir().join(model), &opts).expect(model);
+            for c in CONFIGS.iter().filter(|c| c.model == model) {
+                check(c.name, &class, &dump_ext(&e, c));
+            }
         }
         check("video-720p-cadence", &class, &dump_video(&e));
         check("cpu-256x192", &class, &dump_cpu(&e));

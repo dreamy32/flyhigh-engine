@@ -26,7 +26,8 @@ Details, the CLI commands and the developer environment variables: [docs/develop
 
 ## Checks
 
-CI runs exactly these; run them before opening a pull request.
+CI runs these and a few more (rustdoc links, the DX12 interop test on Windows, the C, C++ and Python examples); run
+them before opening a pull request.
 
 | Check | Command |
 |---|---|
@@ -54,10 +55,13 @@ Two checks need an eye rather than a command:
 These are the rules the engine is built under; a pull request that follows them is easy to review.
 
 1. **Behaviour changes only with tests.** A kernel or plan change comes with the golden plans and the parity; a Pacer
-   change with a trace test (`crates/flyhigh-engine/tests/traces/`); a Stream change with a GPU test; an option with its validation test.
-2. **Every heuristic is an option.** A threshold, a window, a default factor: it is a field of the layer's options
-   struct with a default, a doc comment (the reference is generated from it, so a field without one does not compile)
-   and a field in the report that says what the engine decided. Nothing silent inside a layer.
+   change with a trace test (`crates/flyhigh-engine/tests/traces/`); a Stream change with a GPU test; an option with its
+   validation test.
+2. **A heuristic a host may want to change is an option.** A threshold, a window, a default factor that depends on
+   the content, the GPU or the host: a field of the layer's options struct with a default, a doc comment (the reference
+   is generated from it, so a field without one does not compile) and a field in the report that says what the engine
+   decided. A value fitted once to the models, which a host has no reason to change, is a named constant with a doc
+   comment, not a bare number. Nothing silent inside a layer.
 3. **The public API starts in the documentation.** A new call, option or report field is written into
    `ARCHITECTURE.md` and the API guide first, as the target; the code follows.
 4. **Each layer uses only the public API of the layer below.** The Pacer knows no textures, the Stream no clocks.
@@ -81,7 +85,8 @@ These are the rules the engine is built under; a pull request that follows them 
 - Update what the change touches: the design document, `docs/platforms.md` for a platform finding, the goldens, the
   baseline, `CHANGELOG.md` under Unreleased.
 - CI must be green. A failure in a GPU job is usually real: lavapipe has no tensor cores and the macOS runner no
-  Vulkan, so a change that only works on one kernel class or backend shows up there.
+  Vulkan, so a change that only works on one kernel class or backend shows up there. The macOS job runs on pushes to
+  `main`, not on pull requests.
 - Commit messages: an imperative subject line, then a body with the reasons and the numbers, as the history does.
 
 ## Good first issues
@@ -98,8 +103,8 @@ Work that is well bounded, documented and verifiable without special hardware or
 - Typed error variants with codes across the three surfaces (`anyhow` in Rust today, a message in C and JavaScript).
 - Named presets across the layers (quality, balanced, performance, low-end, game, anime) as data with a generated table.
 - A cookbook recipe: a short, runnable host for one case (offline video processing, a capture plugin skeleton).
-- A Pacer trace from a host or display not yet in `crates/flyhigh-engine/tests/traces/` (a 120 Hz or 144 Hz panel, a laptop iGPU),
-  recorded with the reference web host and added as a replay test.
+- A Pacer trace from a host or display not yet in `crates/flyhigh-engine/tests/traces/` (a 120 Hz or 144 Hz panel, a
+  laptop iGPU), recorded with the reference web host and added as a replay test.
 
 ## Releasing
 
@@ -115,7 +120,7 @@ Checklist for a release:
 2. `CHANGELOG.md`: move Unreleased to the version with the date; `docs/platforms.md` dated for anything re-measured.
 3. The version in the workspace `Cargo.toml` (every crate inherits it); `cargo build --release` once more.
 4. Tag `vX.Y.Z` and push the tag: `.github/workflows/release.yml` builds the C library with the header, the bindings
-   and the model for Windows (with the DXC compiler), Linux and macOS, the browser module, and publishes the GitHub
+   and the models for Windows (with the DXC compiler), Linux and macOS, the browser module, and publishes the GitHub
    release. crates.io and npm are published by hand until the accounts exist.
 
 ## Conduct and security

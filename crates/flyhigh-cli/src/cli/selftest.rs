@@ -208,20 +208,11 @@ pub fn run() -> Result<()> {
         coop_tests::conv_tc_test();
     }
     let blob = Blob::load(&model_dir())?;
-    // the parity golden belongs to one checkpoint: FH_FIXTURES, else the catalogue's `parity_fixture`
+    // the parity golden belongs to one checkpoint: FH_FIXTURES, else the default model's (FlyHighFG, `models/`)
     let fixdir = repo_root().join("fixtures").join("kernels");
-    let paritydir = std::env::var_os("FH_FIXTURES").map(PathBuf::from).unwrap_or_else(|| {
-        let catalogue: Option<Value> = std::fs::read(repo_root().join("models").join("models.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok());
-        catalogue
-            .as_ref()
-            .and_then(|c| c["models"].as_array())
-            .and_then(|m| m.iter().find(|m| m["shipped"].as_bool() == Some(true)))
-            .and_then(|m| m["parity_fixture"].as_str())
-            .map(|f| repo_root().join(f))
-            .unwrap_or_else(|| fixdir.clone())
-    });
+    let paritydir = std::env::var_os("FH_FIXTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("fixtures").join("flyhighfg"));
     let gpu = Gpu::new()?;
     println!("wgpu adapter: {}\nblob: {} tensors\n", gpu.name, blob.man["tensors"].as_object().map_or(0, |t| t.len()));
     // the fixtures are dumped from PyTorch on the research rig and are not in git (see docs/development.md)

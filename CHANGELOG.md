@@ -5,6 +5,86 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-16
+
+### Added
+
+- FlyHighFG2 (`models/flyhighfg2`, 768 k parameters), the model for games and video, and FlyHighFG2s
+  (`models/flyhighfg2s`, 245 k), its light version without the global match, for GPUs too slow for FlyHighFG2.
+  FlyHighFG in `models/` stays the default of the examples and tools (models/README.md).
+- Model format 2, which the FlyHighFG2 models need (docs/model-format.md): the graph ops `gmatch` (global matching),
+  `fill_t`, `contrail_feats` and `contrail_plane`, convex upsampling with weights the op names, and a render without
+  the residual head and with a fourth visibility class (the pixel unmoved in both sources, mixed by the phase).
+- Session option `blend` (C `blend` in place of `reserved`, ABI 1.11; browser and Python `blend`): how an in-between
+  mixes its two warped sources where they disagree. `soft` weights them by visibility; `decisive` lets each pixel take
+  one source, which leaves seams; `fh_v1` (FH_V1, the realtime default) decides by the visibility vote over a box of
+  about 64 px, feathered into a mix where the vote is close, and with `linear_t` moves the pick to the nearer source
+  off the middle (none between t = 0.4 and 0.6, all of it from a quarter of the interval out). FH_V1 needs
+  `fast_render` (the exact render takes `soft`); video mode keeps `soft`. On the fast render both picks follow a fade:
+  the warped sources are first brought to the light of the phase, and a frame of one colour picks nothing.
+- Session option `pin` (C `skip_pin`, ABI 1.11; browser and Python `pin`), FH_Pin, on by default in realtime with the
+  fast render: a pixel where the source frames agree over a textured 5 x 5 patch but the warped frames do not stands on
+  the screen while the world behind it moves (a HUD panel too young for static protection) and keeps the sources' mean.
+  The patches are measured once a pair, not per generated frame. Under `k` auto the stages below one pass drop it
+  with the residual head.
+- Session option `contrail` (C `contrail`, ABI 1.11; browser and Python `contrail`), FH_Contrail, realtime: with a
+  FlyHighFG2 model an in-between follows the acceleration seen across the previous pair instead of the straight path
+  from A to B. FlyHighFG2 learned the bend, FlyHighFG2s computes it from the two pairs' motion. `mouse` (the default)
+  fades the learned bend out where a pair moves 12 to 24 px of an 800-line picture while the host's mouse drives the
+  camera (the camera warp is on), since a flick does not keep the acceleration of the pair before it; `on` keeps the
+  bend, `off` drops it. FlyHighFG ignores the option, and so does a Core session, which is handed each pair on its own
+  and cannot tell which pair came before: FH_Contrail needs a Stream or a Generator.
+- `FH_BLEND`, `FH_PIN` and `FH_CONTRAIL` in the environment set the defaults of the three options.
+- `WarpOptions::middles` (C `FhWarpOptions.middles`, ABI 1.11; browser and Python `middles`; `FH_MOUSE_MIDDLE=1` sets
+  the default), off by default: in realtime with the fast render, while the camera warp is on, a generated frame is
+  rendered from the camera the mouse had at its own moment instead of the blend of its sources' cameras, so a turn
+  that speeds up or slows down between two source frames shows where the camera was. Only what moves with the camera
+  is moved (a weapon or the HUD stays). `FhWarpOptions.reserved` must be 0.
+- The model meta bounds the auto stages (`flyhighfg.json`): precise motion runs at most `lifted_iterations` fine
+  iterations on its lifted level, and `precise_motion` auto drops the stages that become the same; `k` auto runs at
+  most `default_K` refinement passes (two for FlyHighFG, one for the FlyHighFG2 models). Past them a model drifts
+  instead of refining.
+- The Session and Stream reports give `blend`, `pin` and `contrail` as they are in effect, the camera warp's report
+  `middles`.
+- `Generator::push_at` (C `fh_generator_push_at`, ABI 1.11): in realtime, the in-betweens of a source frame at the
+  phases the host gives, in that order, instead of evenly spaced ones, for a host that places frames on its own clock.
+- C `FhOptions` `blend`, `skip_pin` and `contrail` (ABI 1.11): the generator takes the realtime options a session
+  has.
+- Python `Generator` and C++ `fh::Generator` (`push`, `push_at`), and the camera warp in C++ (`Stream::mouse`,
+  `setMouseCaptured`, `setWarpOptions`, `warp`).
+
+### Changed
+
+- Precise motion `auto` on frames above 800 lines, with `internal` auto and no `precise_iterations` given, first tries
+  the motion on the frame's own size and keeps it within half of `precise_budget_ms`, then the 800-line stage and the
+  cheaper ones as before. A host that remembers the stage a device kept remembers this one by its internal size.
+- `models/models.json` lists only the three shipped models, without the `shipped` and `parity_fixture` fields; the
+  self-test's default parity golden is `fixtures/flyhighfg`.
+
+### Fixed
+
+- A model is checked at load for the channels its ops read and the shapes of their weights (`docs/model-format.md`,
+  "What the loader checks"): a graph that read a tensor no op had made, fed an op the wrong number of channels (a
+  three-plane visibility map to a four-class render, a two-plane motion to the FH_Contrail features) or carried convex
+  upsampling or FiLM weights of the wrong shape loaded and then failed when a session was built or rendered other
+  planes' data. A format 1 model with a format 2 op, and a `meta` key of the wrong type (`"1"` or `1.0` for
+  `default_K`), are refused too, and so are attribute values the plan cannot be built with (a `stride` or an `avgpool`
+  `k` of 0, which divided by zero) and a graph that does not end in the render the builder looks for.
+- A `k` outside the model's `K_range` is refused: FlyHighFG2 ran three passes with `k` 3 though it accepts two.
+- Two convex upsampling ops that read one hidden state with different weights both got the weights of the last one.
+- A Stream that ran its pair stage again to time it (the stage pick at start, `pair_cost_ms`) ran it as a first pair,
+  so that pair's frames lost FH_Contrail's bend.
+- `linear_t`: a frame off the middle (x3 and up, or any phase of a display grid) read the motion of the middle at its
+  own pixel, though the content there stood part of its motion away at the middle, so edges of moving things lagged
+  or led. It now reads the motion where that content stood (two more reads of the motion per pixel).
+- The camera warp's calibration took the lag whose robust fit scored best, and a robust fit drops what a wrong lag
+  fails to explain, so it could settle on a wrong lag. The lag now comes from the correlation over all pairs, the gain
+  from a robust fit at that lag.
+- The camera warp's calibration took mouse input that was not a number into every count after it; such input is now
+  dropped.
+- `api::Engine::load` and `from_parts` loaded a model without the checks of `Model::from_dir` (the format version, the
+  tensor table, the graph); they run them now.
+
 ## [0.22.0] - 2026-12-13
 
 ### Changed

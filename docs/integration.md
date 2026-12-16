@@ -12,6 +12,21 @@
 
 All of them run the same network and the same WGSL kernels with the same [defaults](options.md).
 
+## Pick a model
+
+Three models ship ([models/README.md](../models/README.md)); load the directory with `Model::from_dir`,
+`fh_model_load` or, in the browser, `engine.loadModel` on its three files.
+
+| Model | Directory | For |
+|---|---|---|
+| FlyHighFG2 | `models/flyhighfg2/` | games and video |
+| FlyHighFG2s | `models/flyhighfg2s/` | a GPU that FlyHighFG2 does not fit: the same design without the global match and the learned path bend, a third of the parameters |
+| FlyHighFG | `models/` | the model the examples load |
+
+Start with FlyHighFG2 and the defaults (`k` auto, `internal` auto). If the Stream's warm-up settles below the
+480-line network (`internal_height` in the stream's report, on a frame above 960 px), open the stream again with
+FlyHighFG2s: its cheaper pair stage can keep a larger network on the same GPU.
+
 ## Realtime or video mode
 
 - **Realtime** (default): each new source frame produces the in-betweens of (previous, new). No lookahead. Use it for
@@ -38,16 +53,18 @@ At 24 fps that is about 21 ms (realtime) and about 63 ms (video). Players hide i
 That is the floor. The Pacer's default is made for video and keeps 60 ms at least, which a player never notices and
 a hand on a mouse feels at once. Games and anything interactive turn on `low_latency`: the Pacer then keeps the delay
 at what the next in-between needs, (1 - 1/N) of a source interval plus the measured work and the arrival jitter
-beyond what a late in-between can wait. On a
-60 fps stream to a 240 Hz display that is 18 ms from a source frame's arrival to the screen instead of 61 (replayed with
-the work charged, no drops in Auto); 30 fps sources come out at about 31 ms, one interval being 33.
+beyond what a late in-between can wait. The Pacer's tests replay a synthetic 60 fps game to a 240 Hz display with
+1.5 ms per pair and 0.3 ms per generated frame charged (`low_latency_shows_a_game_frame_within_a_source_interval_or_so`
+in `crates/flyhigh-engine/tests/pacer.rs`): 18 ms from a source frame's arrival to the screen instead of 61, with no
+drops in Auto (engine 0.2.0, 2026-11-02).
 
 Two more steps trade for it. A host that presents at any moment polls the Pacer (below), so frames go out when due
 instead of on the next tick. `spread` below 1 shows the source frame sooner by the rest of its interval: the
 in-betweens move towards it in time and on screen alike, so the motion keeps its speed, the frames are held unevenly,
-and a source frame that comes late holds back only itself instead of every frame waiting for the jitter. A recorded
-64 fps game at x2 on 240 Hz, with the work of a mid-range GPU: source frames 12.3 ms after their arrival on ticks,
-10.0 polled, 6.5 polled with `spread` 0.5; in-betweens 5.4, 3.2 and 3.2; all of them shown.
+and a source frame that comes late holds back only itself instead of every frame waiting for the jitter. A 64 fps
+game at x2 on 240 Hz (`crates/flyhigh-engine/tests/traces/game-capture-even-64fps-x2-low-latency.json`), replayed
+with 0.3 ms per pair and 2.6 ms per generated frame charged (engine 0.15.0, 2026-12-10): source frames 12.3 ms after
+their arrival on ticks, 10.0 polled, 6.5 polled with `spread` 0.5; in-betweens 5.4, 3.2 and 3.2; all of them shown.
 
 On Windows a game's own frames also hold the in-betweens back: the GPU works through the game's queue first. A host
 for games raises its process to `set_gpu_priority(GpuPriority::Realtime)` (C `fh_set_gpu_priority(1)`, Python
@@ -103,8 +120,8 @@ if stream.warp(gpu, Shown::Output(out), out, now_ms)? { /* present out (turned) 
 generated one; the result goes into an output slot (the same one is fine). Nothing to configure: the Stream measures
 whether the mouse turns the picture, by how much and how late, and stays off until the fit is strong (two seconds of
 play with some turning), in menus (a released mouse at once, otherwise within a few frames), and for games whose
-mouse drives a cursor. `stream.report().camera_warp` shows what it believes. Costs 0.07 ms per source frame and
-0.06 ms per presented frame at 1080p; a host that never calls `mouse` pays nothing. Rotation only
+mouse drives a cursor. `stream.report().camera_warp` shows what it believes. A host that never calls `mouse` pays
+nothing; what the warp costs is in [performance.md](performance.md#other-measurements). Rotation only
 ([ARCHITECTURE.md](../ARCHITECTURE.md#camera-warp)).
 
 Two things only the host knows. The game's horizontal field of view: give it with `set_warp_options` (`hfov_deg`,
@@ -112,6 +129,9 @@ default 106), and the zoomed one while a scope is up, or the edges of a turned f
 And the overlays it draws itself or knows the place of (its own HUD, a crosshair): with `protection_mask` in the
 session options, the pixels `write_mask` protects are kept in place by the warp too, from the next source frame,
 without waiting for the warp to find them.
+
+With `fast_render`, the warp option `middles` also renders each generated frame from the camera the mouse had at its
+own moment, so a turn that speeds up or slows down between two source frames is shown where the camera was.
 
 ## Events the host must handle
 
@@ -128,20 +148,22 @@ without waiting for the warp to find them.
 
 ## Performance
 
-GPU time per generated frame with the defaults: about 1 ms at 720p on an RTX 5090, 2.1 ms at 720p and 2.4 ms at 1080p
-on an RTX 4060 Ti (native). Levers, in order of effect:
+GPU time per generated frame at 2x, `k` 1, Vulkan: 2.1 ms at 720p and 2.4 ms at 1080p on an RTX 4060 Ti (repair 1),
+about 1 ms at 720p on an RTX 5090 (repair off); [performance.md](performance.md) has the setups and dates. Levers, in
+order of effect:
 
-1. **Internal size.** The automatic size keeps the network at about 480 lines; a smaller one saves time on weak GPUs.
-2. **Autotune.** Native: on by default, persisted through `tune_cache`. Browser: `await engine.autotune(model,
+1. Internal size. The automatic size keeps the network at about 480 lines; a smaller one saves time on weak GPUs.
+2. Autotune. Native: on by default, persisted through `tune_cache`. Browser: `await engine.autotune(model,
    sessionOptions)` once per GPU and size while idle, store the text it resolves with (for example in `localStorage`,
    keyed by GPU, size and `k`) and pass it as the `tune` session option.
-3. **k.** 1 is the default; 2 costs about 20% more.
-4. **Higher factors are cheaper per frame**: the pair stage runs once per source interval and only the mid stage per
+3. `k`. Auto (the default) runs two passes where a Stream's warm-up finds time for them, else one, and never more than
+   the model's `default_K` (one for the FlyHighFG2 models); each pass beyond the first adds about 0.3 ms on an RTX 4060
+   Ti ([performance.md](performance.md)).
+4. Higher factors are cheaper per frame: the pair stage runs once per source interval and only the mid stage per
    generated frame (3x costs about two thirds of 2x per generated frame).
-5. **Fast render with linear t** (`fastRender`, `linearT`): the same picture, 30 to 40% less per generated frame, and
-   each further phase of an interval costs only the render.
-6. **repair** costs 0.2 to 0.6 ms per source pair depending on GPU and network size; set 0 only if you have measured
-   that you need the time.
+5. Fast render with linear t (`fast_render`, `linear_t`): cheaper per generated frame, and each further phase of an
+   interval costs only the render; motion that bends within an interval is followed less closely.
+6. `repair` is off by default; 1 or 2 add work once per source pair.
 
 Keep the engine on the same `GPUDevice` / `wgpu::Device` as your presentation so nothing is copied between devices.
 
@@ -175,9 +197,9 @@ Keep the engine on the same `GPUDevice` / `wgpu::Device` as your presentation so
 |---|---|
 | `precision F16 requested but the device lacks shader-f16` | the GPU or browser has no f16 shaders; leave `precision` automatic and the f32 kernels run |
 | `unknown field` in an options object | a typo in a JavaScript options key; the message lists the valid keys |
-| `option k: 4 is not 1..=3` and the like | an option out of range; the field is named |
+| `option k: 4 is not 0 (auto) or 1..=3` and the like | an option out of range; the field is named |
 | in-betweens smear across a cut or after a seek | the host pushed across a cut with scene cuts off, or did not reset after a seek (see Events) |
 | the first build takes seconds | the autotune at a new size: persist it (`tune_cache` natively, the `tune` option in the browser) or turn `autotune` off |
-| fences or window grids wobble during camera pans | `repair` is 0; use 1 (default) or 2 for drawn content |
+| fences or window grids wobble during camera pans | `repair` is 0 (the default); use 1, or 2 for drawn content |
 | anime characters stutter while the background pans smoothly | animation on twos: use video mode with `cadence` |
 | a HUD or subtitles are dragged along with the motion | turn on `static_protection`, or paint the host's `protection_mask` |

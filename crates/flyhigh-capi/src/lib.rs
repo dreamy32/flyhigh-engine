@@ -42,7 +42,7 @@ pub use stream::*;
 pub use vulkan::*;
 
 use flyhigh_engine::api::{Generator, Mode, Options, OutFrame};
-use flyhigh_engine::{Engine, Model};
+use flyhigh_engine::{Blend, Contrail, Engine, Model};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{c_char, CString};
@@ -88,7 +88,7 @@ pub(crate) unsafe fn write_json(s: &str, buf: *mut c_char, cap: usize) -> i32 {
 /// The C ABI (`FH_ABI_MAJOR` / `FH_ABI_MINOR` in flyhigh.h). The major changes when a struct's layout or a function's
 /// meaning changes, the minor when something is added: a host built for (M, m) runs on (M, m') with m' >= m.
 pub const ABI_MAJOR: u32 = 1;
-pub const ABI_MINOR: u32 = 10;
+pub const ABI_MINOR: u32 = 11;
 
 /// # Safety
 /// `major` and `minor` are null or point to writable `uint32_t`.
@@ -127,9 +127,10 @@ pub extern "C" fn fh_set_gpu_priority(priority: u32) -> i32 {
     })
 }
 
-// Every `Fh*Options` struct starts with `size: u32`, the bytes of the host's build of it. Fields are only appended, and a
-// new one starts at or after the old struct's end (explicit padding where alignment would put it in the old tail
-// padding), so an older host's struct is a prefix of this one and the fields it does not know keep their defaults.
+// Every `Fh*Options` struct starts with `size: u32`, the bytes of the host's build of it. A new field is appended at
+// or after the old struct's end (explicit padding where alignment would put it in the old tail padding) or takes a
+// `reserved` slot, where an older host passes 0, so there 0 must mean the default. An older host's struct is thus a
+// prefix of this one and the fields it does not know keep their defaults.
 
 /// Writes the first `size` bytes of `defaults` to `out`, `size` in its first field.
 /// # Safety
@@ -177,13 +178,15 @@ pub(crate) unsafe fn options_size_wh(host: *const u32) -> Result<(u32, u32), Str
     Ok(unsafe { (host.add(1).read(), host.add(2).read()) })
 }
 
-/// Options for `fh_generator_create`; start from `fh_options_init(&o, sizeof o, w, h)`. `k` 1..3 (0 = auto: two, one on the coarse level of precise motion);
-/// `internal_w/h` 0 = automatic (the 480-line rung for frames above 960 px, else the frame size); `mode` 0 = realtime,
-/// 1 = video (one frame of lookahead); `repair` 0/1/2 (default 0); `cadence` 0/1
-/// (video only); `render_sampling` 0 = the model's, 1 = bilinear, 2 = bicubic; `keep_static` 0/1 static protection
-/// (HUD, logos); `static_frames` unchanged frames before protecting (0 = default 8); `static_tolerance` levels still
-/// counted as unchanged (default 4); `fast_render` 1 = texture-sampled render (same quality, cheaper per generated
-/// frame); `linear_t` 1 = the t-dependent network once per pair (with fast_render).
+/// Options for `fh_generator_create`; start from `fh_options_init(&o, sizeof o, w, h)`. `k` 1..3 (0 = auto: two, one on
+/// the coarse level of precise motion, at most the model's `default_K`); `internal_w/h` 0 = automatic (the 480-line
+/// rung for frames above 960 px, else the frame size); `mode` 0 = realtime, 1 = video (one frame of lookahead);
+/// `repair` 0/1/2 (default 0); `cadence` 0/1 (video only); `render_sampling` 0 = the model's, 1 = bilinear, 2 =
+/// bicubic; `keep_static` 0/1 static protection (HUD, logos); `static_frames` unchanged frames before protecting (0 =
+/// default 8); `static_tolerance` levels still counted as unchanged (default 4); `fast_render` 1 = texture-sampled
+/// render (same quality, cheaper per generated frame); `linear_t` 1 = the t-dependent network once per pair (with
+/// fast_render); `blend`, `skip_pin` and `contrail` (ABI 1.11) as in `FhSessionOptions`, realtime only (a generator
+/// has no camera warp, so `contrail` 0 bends as 1 does).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FhOptions {
@@ -202,6 +205,43 @@ pub struct FhOptions {
     pub static_tolerance: u32,
     pub fast_render: u32,
     pub linear_t: u32,
+    pub blend: u32,
+    pub skip_pin: u32,
+    pub contrail: u32,
+}
+
+pub(crate) fn blend_code(b: Blend) -> u32 {
+    match b {
+        Blend::FhV1 => 0,
+        Blend::Decisive => 1,
+        Blend::Soft => 2,
+    }
+}
+
+pub(crate) fn blend_from(code: u32) -> Result<Blend, String> {
+    match code {
+        0 => Ok(Blend::FhV1),
+        1 => Ok(Blend::Decisive),
+        2 => Ok(Blend::Soft),
+        b => Err(format!("unknown blend {b} (0 fh_v1, 1 decisive, 2 soft)")),
+    }
+}
+
+pub(crate) fn contrail_code(c: Contrail) -> u32 {
+    match c {
+        Contrail::Mouse => 0,
+        Contrail::On => 1,
+        Contrail::Off => 2,
+    }
+}
+
+pub(crate) fn contrail_from(code: u32) -> Result<Contrail, String> {
+    match code {
+        0 => Ok(Contrail::Mouse),
+        1 => Ok(Contrail::On),
+        2 => Ok(Contrail::Off),
+        c => Err(format!("unknown contrail {c} (0 mouse, 1 on, 2 off)")),
+    }
 }
 
 pub struct FhGenerator {
@@ -244,6 +284,9 @@ pub extern "C" fn fh_options_default(width: u32, height: u32) -> FhOptions {
         static_tolerance: o.static_tolerance,
         fast_render: 0,
         linear_t: 0,
+        blend: blend_code(o.blend),
+        skip_pin: u32::from(!o.pin),
+        contrail: contrail_code(o.contrail),
     }
 }
 
@@ -302,6 +345,15 @@ pub unsafe extern "C" fn fh_generator_create(
         opts.static_tolerance = o.static_tolerance;
         opts.fast_render = o.fast_render != 0;
         opts.linear_t = o.linear_t != 0;
+        opts.blend = match blend_from(o.blend) {
+            Ok(b) => b,
+            Err(err) => return refuse(err),
+        };
+        opts.pin = o.skip_pin == 0;
+        opts.contrail = match contrail_from(o.contrail) {
+            Ok(c) => c,
+            Err(err) => return refuse(err),
+        };
         let engine = flyhigh_engine::api::Engine::from_core(e, m);
         match Generator::new(&engine, opts) {
             Ok(gen) => Box::into_raw(Box::new(FhGenerator { engine, gen, pending: VecDeque::new() })),
@@ -339,6 +391,39 @@ pub unsafe extern "C" fn fh_generator_push(g: *mut FhGenerator, rgba: *const u8,
         let g = unsafe { &mut *g };
         let frame = unsafe { std::slice::from_raw_parts(rgba, len) };
         match g.gen.push(&g.engine, frame, factor) {
+            Ok(outs) => {
+                g.pending.extend(outs);
+                g.pending.len() as i32
+            }
+            Err(err) => {
+                set_err(err);
+                -1
+            }
+        }
+    })
+}
+
+/// Realtime: push one source frame and generate the in-betweens at the `n` phases in `phases`, each in (0, 1). Returns
+/// the number of output frames now queued, or -1.
+/// # Safety
+/// `g` is a live handle; `rgba` points to `len` readable bytes; `phases` points to `n` floats (may be null when n = 0).
+#[no_mangle]
+pub unsafe extern "C" fn fh_generator_push_at(
+    g: *mut FhGenerator,
+    rgba: *const u8,
+    len: usize,
+    phases: *const f32,
+    n: usize,
+) -> i32 {
+    guard(-1, || {
+        if g.is_null() || rgba.is_null() || (phases.is_null() && n > 0) {
+            set_err("null argument");
+            return -1;
+        }
+        let g = unsafe { &mut *g };
+        let frame = unsafe { std::slice::from_raw_parts(rgba, len) };
+        let phases = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(phases, n) } };
+        match g.gen.push_at(&g.engine, frame, phases) {
             Ok(outs) => {
                 g.pending.extend(outs);
                 g.pending.len() as i32

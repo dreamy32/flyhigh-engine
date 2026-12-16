@@ -25,20 +25,66 @@ pub struct RenderOpts<'a> {
     pub fsx: f32,
     pub fsy: f32,
     pub cubic: bool,
-    /// render.wgsl's mode word as `NetOpts::render_flags` gives it (bits 0 to 2); bit 3 is set here when `age_tiles`
-    /// is given
+    /// render.wgsl's mode word as `NetOpts::render_flags` gives it; bit 3 is set here when `age_tiles` is given
     pub flags: u32,
     pub static_age: Option<(&'a Buffer, u32)>,
     pub age_tiles: Option<&'a Buffer>,
+    /// the phase, read by the in-place class (flags bit 4)
+    pub t: f32,
 }
+
+/// pick.wgsl
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PickParams {
+    hq: u32,
+    wq: u32,
+    v0: u32,
+    r: u32,
+    feather: f32,
+    vs: f32,
+    _a: u32,
+    _b: u32,
+}
+
+/// The coherent pick's box radius in pixels of the rendered frame, turned into map cells by the frame's width (a cell
+/// covers more pixels when the network runs below the frame's size), and the vote margin on either side of a tie over
+/// which the pick fades from one source to the other.
+pub const PICK_RADIUS_PX: f32 = 32.0;
+pub const PICK_FEATHER: f32 = 0.1;
 
 impl Gpu {
     /// The plain render at the network's own resolution, no static protection.
     pub fn render(&self, a: &Tensor, b: &Tensor, ftq: &Tensor, vtq: &Tensor, rt: &Tensor, cubic: bool) -> OpOutput {
         self.render_ex(
             &RenderInputs { a, b, flow: ftq, vis: vtq, residual: rt },
-            &RenderOpts { fsx: ftq.scale, fsy: ftq.scale, cubic, flags: 0, static_age: None, age_tiles: None },
+            &RenderOpts { fsx: ftq.scale, fsy: ftq.scale, cubic, flags: 0, static_age: None, age_tiles: None, t: 0.5 },
         )
+    }
+    /// The decisive blend's coherent pick from the visibility maps `vtq` (a view allowed): the weight of A per map
+    /// cell, for `RenderOpts::pick` and the fast render's maps. `frame_w`: the rendered frame's width.
+    pub fn coherent_pick(&self, vtq: &Tensor, frame_w: u32) -> (Rc<Buffer>, Vec<crate::Step>) {
+        let cell_px = frame_w as f32 / vtq.w.max(1) as f32;
+        let p = PickParams {
+            hq: vtq.h,
+            wq: vtq.w,
+            v0: vtq.c0,
+            r: (PICK_RADIUS_PX / cell_px).round() as u32,
+            feather: PICK_FEATHER,
+            vs: vtq.scale,
+            _a: 0,
+            _b: 0,
+        };
+        let cells = (vtq.h * vtq.w) as usize;
+        let (rows, pick) = (self.alloc(cells), self.alloc(cells));
+        let groups = workgroups_2d(vtq.w, vtq.h, 1);
+        let mut q = p;
+        q.v0 = 0;
+        let steps = vec![
+            self.compute_step("pick_rows", &[&*vtq.buf], bytemuck::bytes_of(&p), &rows, groups),
+            self.compute_step("pick_cols", &[&*rows], bytemuck::bytes_of(&q), &pick, groups),
+        ];
+        (pick, steps)
     }
     pub fn render_ex(&self, i: &RenderInputs, o: &RenderOpts) -> OpOutput {
         self.render_ex_to(i, o, None)
@@ -60,6 +106,10 @@ impl Gpu {
             cubic: o.cubic as u32,
             min_age: o.static_age.map_or(0, |s| s.1),
             decisive: o.flags | (o.age_tiles.is_some() as u32) << 3,
+            t: o.t,
+            _a: 0,
+            _b: 0,
+            _c: 0,
         };
         let ins = [&*a.buf, &*b.buf, &*ftq.buf, &*vtq.buf, &*rt.buf];
         let s = match o.static_age {

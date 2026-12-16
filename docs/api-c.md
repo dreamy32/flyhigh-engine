@@ -5,10 +5,12 @@ is `include/flyhigh.h`. C++, C#, Python and other FFI hosts call the same functi
 layers are opaque handles: `FhEngine` (the device), `FhModel`, `FhSession` (two frames in, one frame at phase `t`
 out), `FhStream` (frames with timestamps in, intervals out), `FhPacer` (what to present on this tick, what to
 generate) and `FhGenerator` (the CPU convenience: source frames in, the frames to display out, in order). Frames cross
-the ABI as RGBA8 bytes (`width * height * 4`); GPU frames come in through the interop calls (`fh_session_import_d3d11`, `fh_stream_import_d3d11`; [D3D11 interop](#d3d11-interop); [Vulkan interop](#vulkan-interop) from the host's own Vulkan device). An engine, the models
-given to it and every session, stream and generator made from them share state: use that group from one thread at a
-time (a pacer shares nothing). A failed call returns `NULL` or `-1` and `fh_last_error()` has the message. All
-options and defaults: [options.md](options.md).
+the ABI as RGBA8 bytes (`width * height * 4`); GPU frames come in through the interop calls
+(`fh_session_import_d3d11`, `fh_stream_import_d3d11`: [D3D11 interop](#d3d11-interop); [Vulkan
+interop](#vulkan-interop) from the host's own Vulkan device). An engine, the models given to it and every session,
+stream and generator made from them share state: use that group from one thread at a time (a pacer shares nothing).
+A failed call returns `NULL` or `-1` and `fh_last_error()` has the message. All options and defaults:
+[options.md](options.md).
 
 ## Versions and option structs
 
@@ -21,7 +23,8 @@ Every `Fh*Options` struct begins with `uint32_t size`. Fill a struct with `fh_*_
 change the fields you need and pass it: the library reads `size` bytes and keeps its own defaults for the fields a
 host built against an older header does not have. A `size` bigger than the library's struct (a host newer than the
 library) is refused with the sizes in `fh_last_error()`. The `fh_*_options_default()` functions that return a struct
-by value still work for this release and go in the next.
+by value are deprecated: the struct they return has the library's size, so they are safe only with the header the
+library was built from. Use `fh_*_options_init`.
 
 ```c
 uint32_t major, minor;
@@ -43,7 +46,7 @@ fh_engine_options_init(&eo, sizeof eo);
 FhEngine* engine = fh_engine_create(&eo);                       // the device, once; NULL = defaults
 FhModel* model = fh_model_load("models");                       // graph.json, flyhighfg.json, flyhighfg.bin
 FhSessionOptions so;
-fh_session_options_init(&so, sizeof so, 1920, 1080);            // internal auto, k 1, repair 1, the model's sampler
+fh_session_options_init(&so, sizeof so, 1920, 1080);            // internal auto, k auto, repair 0, the model's sampler
 FhSession* s = fh_session_create(engine, model, &so);           // the plans for one size
 
 int a = fh_session_add_input(s), b = fh_session_add_input(s), out = fh_session_add_output(s);
@@ -64,9 +67,12 @@ fh_session_read_rgba(s, out, rgba, 1920 * 1080 * 4);           // waits for the 
   (format version, tensor table); `fh_model_info` is the model as JSON. Several models may live beside one engine.
 - `FhSessionOptions`: `width`, `height`, `internal_w` / `internal_h` (0, 0 = automatic: the 480-line rung above
   960 px), `k`, `repair`, `render` (0 model, 1 bilinear, 2 bicubic), `keep_static` with `static_frames` /
-  `static_tolerance`, `fast_render`, `linear_t`, `keep_maps`, `protection_mask` (the mask comes through
-  `fh_session_write_mask` / `fh_stream_write_mask`, one byte per pixel), `tune` (the autotune table text). An option out of range
-  fails `fh_session_create` with the field named in `fh_last_error`.
+  `static_tolerance` / `static_cell`, `fast_render`, `linear_t`, `keep_maps`, `protection_mask` (the mask comes
+  through `fh_session_write_mask` / `fh_stream_write_mask`, one byte per pixel), `nearest_source`, `precise_motion`
+  with `precise_budget_ms` / `precise_iterations` (below), `skip_refine`, `tune` (the autotune table text). ABI 1.11
+  adds three realtime fields, 0 being the default of each: `blend` (0 FH_V1, 1 decisive, 2 soft), `skip_pin` (1 turns
+  FH_Pin off) and `contrail` (0 mouse, 1 on, 2 off; a stream runs it, a Core session and FlyHighFG ignore it). FH_V1 and
+  FH_Pin need `fast_render`. An option out of range fails `fh_session_create` with the field named in `fh_last_error`.
 - `fh_session_pair_timed` / `fh_session_mid_timed` give GPU milliseconds from timestamp queries (1 measured, 0 none
   on this device). `fh_session_warm_up` compiles every kernel before the first real frame. `fh_session_generate` is
   `pair` and `mid` in one call. `fh_session_report_json`: sizes, plan steps, slots.
@@ -93,25 +99,27 @@ if (fh_stream_generate(st, engine, 0.5f, out) == 1) present_output(out); else pr
 
 `FhStreamOptions`: `mode` (0 realtime, 1 video with one frame of lookahead), `cadence`, `scene_cut` (the threshold;
 0 = never), `held_frames` with `held_mean` / `held_max`, `inputs` / `outputs` created up front. `fh_stream_generate`
-returns 1 written, 0 the source frame is enough (t = 0 without re-timing, or a held frame in video mode). `fh_stream_read_rgba`, `fh_stream_warm_up`,
-`fh_stream_reset` (seek, decoder gap), `fh_stream_report_json`. Details: [ARCHITECTURE.md](../ARCHITECTURE.md).
+returns 1 written, 0 the source frame is enough (t = 0 without re-timing, or a held frame in video mode).
+`fh_stream_read_rgba`, `fh_stream_warm_up`, `fh_stream_reset` (seek, decoder gap), `fh_stream_report_json`. Details:
+[ARCHITECTURE.md](../ARCHITECTURE.md).
 
 Precise motion by budget (ABI 1.6): `precise_motion = 2` in `FhSessionOptions` with `precise_budget_ms` (0 = 6 ms).
 `fh_stream_warm_up` times what a source frame costs at x2 (the pair stage, the t-dependent network and one frame) and
-keeps precise motion when it fits the budget. Over it, the motion is refined twice instead of three times and timed
-again, and past that the stream is rebuilt with the plain pair stage; slots, imported textures and the mask stay.
-`k = 0` (auto, the default from ABI 1.7) does the same for the plain stage: two passes when they fit the budget, else
-one, then one without the residual head (`skip_refine`, ABI 1.9), then that with static protection on 2 x 2 cells
-(`static_cell` 2, ABI 1.10; with `keep_static`, `fast_render` and no `protection_mask`) and, with `internal_w/h` 0, a
-network on 352 and on 264 lines of a 1080p frame. A game host sharing the GPU passes a lower budget. The report's
-`precise_motion`, `precise_iterations`, `k`, `refine`, `static_cell`, the internal size and `precise_pair_ms` say what
-it chose and why. The timing
-submits runs back to back until one fits the budget
-or, for the first stage, for about 400 ms of GPU time: a GPU that idled before the stream opened runs several times
-slower at its lower clocks until the load raises them. `precise_pair_ms` is the time the choice was made on, at most
-the pair's time on raised clocks when it fits. `precise_iterations` (ABI 1.8; 0 = three) sets where precise motion
-starts: a host that stores the report's `precise_iterations` per device and passes it back skips timing the stages a
-GPU had no room for. A device without GPU timestamps runs the plain pair stage.
+keeps precise motion when it fits the budget. On a frame above 800 lines with `internal_w/h` 0 and
+`precise_iterations` 0 it first tries the motion on the frame's own size, which must fit half the budget. Over the
+budget, the motion is refined twice instead of three times and timed again, and past that the stream is rebuilt with
+the plain pair stage; slots, imported textures and the mask stay. `k = 0` (auto, the default from ABI 1.7) does the
+same for the plain stage: two passes when they fit the budget, else one, then one without the residual head
+(`skip_refine`, ABI 1.9) and FH_Pin, then that with static protection on 2 x 2 cells (`static_cell` 2, ABI 1.10; with
+`keep_static`, `fast_render` and no `protection_mask`) and, with `internal_w/h` 0, a network on 352 and on 264 lines
+of a 1080p frame. A game host sharing the GPU passes a lower budget. The report's `precise_motion`,
+`precise_iterations`, `k`, `refine`, `static_cell`, the internal size and `precise_pair_ms` say what it chose and why.
+The timing submits runs back to back until one fits the budget or, for the first stage, for about 400 ms of GPU time:
+a GPU that idled before the stream opened runs several times slower at its lower clocks until the load raises them.
+`precise_pair_ms` is the time the choice was made on, at most the pair's time on raised clocks when it fits.
+`precise_iterations` (ABI 1.8; 0 = three) sets where precise motion starts: a host that stores the report's
+`precise_iterations` per device and passes it back skips timing the stages a GPU had no room for. A device without
+GPU timestamps runs the cheapest stage.
 
 Camera warp (games): `fh_stream_mouse(st, engine, t_ms, dx, dy)` per mouse event, on the clock of `pts` (arrival
 times in host ms), `fh_stream_set_mouse_captured(st, 0 / 1)`, and at present time
@@ -119,9 +127,10 @@ times in host ms), `fh_stream_set_mouse_captured(st, 0 / 1)`, and at present tim
 with `output` 1) turned by the mouse motion since, into output slot `out`; 1 = present `out`, 0 = present the frame
 as it is ([integration guide](integration.md#input-latency-the-camera-warp)). The game's field of view and the
 screen-lock thresholds go in `FhWarpOptions` (`fh_warp_options_init(&wo, sizeof wo)`, then
-`fh_stream_set_warp_options(st, engine, &wo)`, at any time; [options.md](options.md#warp-options)). With
-`protection_mask` in the session options, the pixels `fh_stream_write_mask` protects are also kept in place by the
-warp and left out of its shift search.
+`fh_stream_set_warp_options(st, engine, &wo)`, at any time; [options.md](options.md#warp-options)), and so does
+`middles` (ABI 1.11): 1 renders each generated frame from the camera the mouse had at its own moment (realtime,
+`fast_render`). With `protection_mask` in the session options, the pixels `fh_stream_write_mask` protects are also
+kept in place by the warp and left out of its shift search.
 
 ## D3D11 interop
 
@@ -201,8 +210,8 @@ fh_stream_copy_out(stream, engine, out, out_buffer, pitch, done, w);   /* signal
 
 ## Pacer (`fh_pacer_*`)
 
-The engine's scheduler for a host with its own display loop ([ARCHITECTURE.md](../ARCHITECTURE.md)): pure logic, no clock,
-every call takes `now` in the host's monotonic milliseconds.
+The engine's scheduler for a host with its own display loop ([ARCHITECTURE.md](../ARCHITECTURE.md)): pure logic, no
+clock, every call takes `now` in the host's monotonic milliseconds.
 
 ```c
 FhPacerOptions o;
@@ -263,20 +272,28 @@ for (each source frame) {
 fh_generator_destroy(g);
 ```
 
-`FhOptions` mirrors the session options plus `mode` (0 realtime, 1 video) and `cadence`; `push` queues the frames to
-display in order (realtime: the in-betweens of (previous, this), then this frame; video: the interval two frames back
-after the third push, `fh_generator_warmup` says how many). It uploads and reads back every frame; GPU hosts use the
-Core and the Stream instead.
+`FhOptions` holds part of the session options (size, internal size, `k`, `repair`, sampler, static protection,
+`fast_render`, `linear_t`, and from ABI 1.11 `blend`, `skip_pin` and `contrail`; the others keep their defaults) plus
+`mode` (0 realtime, 1 video) and `cadence`; `push`
+queues the frames to display in order (realtime: the in-betweens of (previous, this), then this frame; video: the
+interval two frames back after the third push, `fh_generator_warmup` says how many). In realtime
+`fh_generator_push_at(g, rgba, len, phases, n)` (ABI 1.11) generates the in-betweens at the given phases in (0, 1)
+instead of evenly spaced ones, for a host that places frames on its own clock; video mode refuses it. It uploads and
+reads back every frame; GPU hosts use the Core and the Stream instead.
 
 ## Zero-filled structs
 
-A zero-filled `FhSessionOptions` or `FhOptions` is valid but turns repair off (its default is 1) and asks for `k` 0
-(`FhOptions`: the default 1; `FhSessionOptions`: an error, `k` must be 1 to 3). Start from the defaults.
+A zero-filled struct has `size` 0 and is refused. Start from `fh_*_options_init`. With `size` (and a session's frame
+size) set by hand, a zeroed `FhSessionOptions` or `FhOptions` keeps the defaults except static protection, which is
+off (`keep_static`). In the other structs zero is not the default: a zeroed `FhStreamOptions` turns the scene-cut
+test off and creates no slots up front, a zeroed `FhEngineOptions` turns tensor cores, autotune and compact memory
+off, and a zeroed `FhWarpOptions` or `FhPacerOptions` is refused.
 
 ## Bindings
 
 `bindings/python/flyhigh.py` (ctypes, standard library only) and `bindings/cpp/flyhigh.hpp` (header only, RAII) wrap
-this ABI one to one; `examples/c/` is a C host with a `CMakeLists.txt`. See [bindings/README.md](../bindings/README.md).
+the engine, model, session, stream, generator and pacer calls of this ABI; `examples/c/` is a C host with a
+`CMakeLists.txt`. See [bindings/README.md](../bindings/README.md).
 
 ## Tests
 

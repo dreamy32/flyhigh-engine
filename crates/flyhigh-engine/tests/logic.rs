@@ -118,3 +118,14 @@ fn camera_move_on_twos_uses_the_jump_rule_with_a_mask() {
     assert!(!r.full, "during a camera move only the element is re-timed (masked composite)");
     assert_eq!(r.sess, ORDER[1]);
 }
+
+#[test]
+fn a_fill_of_t_starts_the_per_t_stage() {
+    let ops: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[{"op":"conv","in":["x"],"out":["y"]},{"op":"fill_t","in":["y"],"value":"t","out":["z"]},
+            {"op":"fill_t","in":["y"],"value":-4.0,"out":["w"]}]"#,
+    )
+    .unwrap();
+    assert_eq!(flyhigh_engine::mid_start(&ops), 1);
+    assert_eq!(flyhigh_engine::mid_start(&ops[2..]), 1, "a number is no phase");
+}

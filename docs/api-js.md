@@ -3,12 +3,13 @@
 `examples/web/pkg/flyhigh_web.js` is a wasm-bindgen ES module built by `tools/build_web.sh` (not in git; rebuild:
 [development.md](development.md)). The engine's layers are classes: `FhEngine` (the device), `FhModel`, `FhSession`
 (two frames in, one frame out), `FhStream` (frames with timestamps in, intervals out) and `FhPacer` (what to present
-on each tick, what to generate). Options, infos and reports are plain objects with the JSON shapes of the Rust types;
-option and input objects take their keys in camelCase or in snake_case, reports and ticks come back in snake_case;
-unknown option keys are rejected with the valid list. One `FhEngine` per page. Calls are synchronous unless they return
-a promise. Options and defaults: [options.md](options.md). The browser pieces around the classes (how a `<video>`
-gets into a slot in each browser, the canvas, the ticks, the readbacks Firefox sits on, the cost samples) are
-`adapters.js`, shipped next to the module (below).
+on each tick, what to generate). Options, infos and reports are plain objects with the JSON shapes of the Rust types.
+Engine and session options take camelCase keys only; stream, warp and Pacer options and source frames take camelCase
+or snake_case. Reports and ticks come back in snake_case; unknown option keys are rejected with the valid list. One
+`FhEngine` per page. Calls are synchronous unless they return a promise. Options and defaults:
+[options.md](options.md). The browser pieces around the classes (how a `<video>` gets into a slot in each browser, the
+canvas, the ticks, the readbacks Firefox sits on, the cost samples) are `adapters.js`, shipped next to the module
+(below).
 
 Requirements: WebGPU (Chrome / Edge 120+, Firefox 141+ on Windows). With the `shader-f16` feature the engine runs its
 f16 kernels, without it the f32 kernels. Chrome MV3 extensions need `'wasm-unsafe-eval'` in their CSP.
@@ -36,7 +37,7 @@ console.log(engine.info(), model.info());                            // { name, 
 | `engine.info()`, `engine.report()` | the device, its kernel class, timestamp queries; kernels compiled, autotune entries, cumulative `tensor_bytes`, and live and peak allocation bytes in [`memory`](../ARCHITECTURE.md#options-and-reports) |
 | `engine.kernelSource(name)` | `{ code, entry }`, the WGSL and entry point of a kernel exactly as this device compiles it (null for an unknown name). Pass every name you will `precompile` to `device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: entry } })` at once, and await them all: the browser compiles them in parallel off the compositing thread (a cold site: about 0.5 s instead of about 2 s), and `precompile` / `stream` then find them in its cache |
 | `engine.compiledKernels()`, `engine.precompile(names)` | the kernels compiled so far, and compiling named ones ahead of `stream` (unknown names skipped; returns how many it compiled). Chrome compiles in the process that composites the page and caches per site, so a stream's worth at once freezes a playing video for about a second on a new site: record `compiledKernels()` once, then `precompile` two or three names per animation frame (awaiting `device.queue.onSubmittedWorkDone()` between) before opening the stream |
-| `engine.loadModel(graphText, manifestText, weightBytes)` | an `FhModel`; the loader checks the format version and the tensor table. `model.info()`: name, training step, graph size, render sampler |
+| `engine.loadModel(graphText, manifestText, weightBytes)` | an `FhModel`; the loader checks the format version and the tensor table. `model.info()`: name, training step, graph size, render sampler, format version |
 | `engine.session(model, sessionOptions)` | an `FhSession` |
 | `engine.stream(model, sessionOptions, streamOptions)` | an `FhStream` |
 | `await engine.autotune(model, sessionOptions)` | times the conv kernels of that configuration (5 to 15 s of GPU time; run it idle, once per GPU and size) and resolves with the table as text: store it (for example in `localStorage`, keyed by GPU, size and `k`) and pass it as the `tune` session option. Resolves with an empty string on a device without timestamp queries |
@@ -47,9 +48,11 @@ for the engine's lifetime.
 
 Session options: `{ width, height, internal: 'auto' | 'frame' | [w, h], k, repair, render: 'model' | 'bilinear' |
 'bicubic', staticProtection: false | true | { frames, tolerance, cell }, fastRender, linearT, keepMaps, protectionMask,
-nearestSource, preciseMotion, preciseBudgetMs, preciseIterations, tune }`. Only `width` and `height` are required; the
-defaults are those of [options.md](options.md) (`internal` auto = the 480-line rung above 960 px, `k` 0 = auto, `repair`
-0).
+nearestSource, preciseMotion: false | true | 'auto', preciseBudgetMs, preciseIterations, refine, blend: 'fh_v1' |
+'decisive' | 'soft', pin, contrail: 'mouse' | 'on' | 'off', tune }`. Only `width` and `height` are required; the
+defaults are those of [options.md](options.md) (`internal` auto = the 480-line rung above 960 px, `k` 0 = auto,
+`repair` 0). `blend`, `pin` and `contrail` act in realtime only; FH_V1 and FH_Pin need `fastRender`. FH_Contrail needs
+a stream, since a Core session cannot tell which pair came before, and FlyHighFG ignores it.
 
 ## `FhSession`: two frames in, one frame out
 
@@ -92,29 +95,34 @@ if (p.statsPending) await stream.stats();                           // video + c
 
 Stream options: `{ mode: 'realtime' | 'video', cadence, scene_cut: { threshold } | null, held_frames: { mean, max }
 | null, inputs, outputs }` (defaults: realtime, scene cuts on at 0.06, held frames off, four slots each).
-`generate(t, out)` returns `false` when nothing was written (t = 0 without re-timing, or a held frame in video mode: the source frame is enough);
-`realReplaced()`, `reset()` (seek, decoder gap), `writeMask(bytes)`, `await readRgba(out)`, `report()`, `options()`.
+`generate(t, out)` returns `false` when nothing was written (t = 0 without re-timing, or a held frame in video mode:
+the source frame is enough); `realReplaced()`, `reset()` (seek, decoder gap), `writeMask(bytes)`,
+`await readRgba(out)`, `report()`, `options()`.
+
 Camera warp on a pointer-locked page: `mouse(performance.now(), e.movementX, e.movementY)` per `pointermove`,
 `setMouseCaptured(document.pointerLockElement !== null)` on `pointerlockchange`, and at present time
 `warp(output, slot, out, now)` (true: present output slot `out`; false: present the frame as it is). It needs `push`
 timestamps on the same clock (`performance.now()` at arrival), not media time
 ([integration guide](integration.md#input-latency-the-camera-warp)). `setWarpOptions({ hfovDeg, lockMargin, lockRel,
-lockStill, lockStillRel, lockConfirm })` sets the game's field of view and the screen-lock thresholds at any time
-([options.md](options.md#warp-options)); with `protectionMask` in the session options, the pixels `writeMask` protects
-are also kept in place by the warp. `report().camera_warp` has the calibration, `hfov_deg` and `host_mask`.
+lockStill, lockStillRel, lockConfirm, middles })` sets the game's field of view, the screen-lock thresholds and
+`middles` (with `fastRender`: each generated frame rendered from the camera the mouse had at its own moment) at any
+time ([options.md](options.md#warp-options)); with `protectionMask` in the session options, the pixels `writeMask`
+protects are also kept in place by the warp. `report().camera_warp` has the calibration, `hfov_deg` and `host_mask`.
+
 `pacer.wantsPair()` after `sourceFrame` says whether anything will be generated from the pair that frame closed. On a
 cut, a held frame, a factor of 1 or a pair the GPU has no time for it is `false`, and `pushIdle(slot, pts)` takes the
 frame without the pair stage, which is most of what a source frame costs: `generate` then returns `false` until the
-next push, and later frames come out as they would have. In video mode every pair is read and `pushIdle` is `push`.
-A host that feeds the pair cost from its own timed pushes keeps timing a real `push` now and then while `wantsPair()` is
-`false` (`CostSampler` does, one push in thirty): the Pacer uses that cost to decide whether the GPU has time for a pair.
+next push, and later frames come out as they would have. In video mode every pair is read and `pushIdle` is `push`. A
+host that feeds the pair cost from its own timed pushes keeps timing a real `push` now and then while `wantsPair()` is
+`false` (`CostSampler` does, one push in thirty): the Pacer uses that cost to decide whether the GPU has time for a
+pair.
+
 `pushTimed(slot, pts)` and `generateTimed(t, out)` add `cost`, a promise of GPU milliseconds for the Pacer's
-`costSample`. If timing is unavailable or all readback slots are busy, the work still runs and `cost` resolves
-to `null`. `generateTimed` also returns `timing`, a promise of `{ setupMs, frameMs, totalMs }` or `null`.
-Its `cost` remains the per-frame time (`frameMs`). Use `totalMs` to measure the full call, including
-the once-per-pair refinement (`setupMs`), which is `null` when no setup ran. In Firefox a pending
-readback (`classify`, `stats`, a `cost`) resolves only on GPU polls (70 to 100 ms); submit an empty command buffer
-every millisecond while one is pending (`device.queue.submit([])`) and it resolves in 5 ms.
+`costSample`. If timing is unavailable or all readback slots are busy, the work still runs and `cost` resolves to
+`null`. `generateTimed` also returns `timing`, a promise of `{ setupMs, frameMs, totalMs }` or `null`; its `cost` is
+the per-frame time (`frameMs`), and `totalMs` includes the once-per-pair refinement (`setupMs`, `null` when no setup
+ran). In Firefox a pending readback (`classify`, `stats`, a `cost`) resolves only on GPU polls (70 to 100 ms); submit
+an empty command buffer every millisecond while one is pending (`device.queue.submit([])`) and it resolves in 5 ms.
 
 ## `FhPacer`: what to present, what to generate
 

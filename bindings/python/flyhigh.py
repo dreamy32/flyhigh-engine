@@ -1,8 +1,9 @@
 """FlyHigh Engine for Python: ctypes over the C ABI (crates/flyhigh-capi, include/flyhigh.h).
 
 The engine's layers as classes: Engine (the device), Model, Session (two frames in, one frame at phase t out), Stream
-(frames with timestamps in, intervals out) and Pacer (what to present on this tick, what to generate). Frames are RGBA8
-bytes (width * height * 4); any object with the buffer protocol works (bytes, bytearray, numpy arrays).
+(frames with timestamps in, intervals out), Generator (source frames in, the frames to display out, all on the CPU)
+and Pacer (what to present on this tick, what to generate). Frames are RGBA8 bytes (width * height * 4); any object
+with the buffer protocol works (bytes, bytearray, numpy arrays).
 
     import flyhigh
     engine = flyhigh.Engine()                         # the device; Engine(precision="f32") forces the f32 path
@@ -26,8 +27,8 @@ from ctypes import (POINTER, Structure, byref, c_char, c_char_p, c_double, c_flo
                     c_uint32, c_uint64, c_void_p, create_string_buffer)
 from typing import Optional, Sequence
 
-__all__ = ["FlyHighError", "Engine", "Model", "Session", "Stream", "Pacer", "Classification", "Push", "Request",
-           "Tick", "Present", "library_path"]
+__all__ = ["FlyHighError", "Engine", "Model", "Session", "Stream", "Generator", "Pacer", "Classification", "Push",
+           "Request", "Tick", "Present", "library_path"]
 
 
 class FlyHighError(RuntimeError):
@@ -35,7 +36,7 @@ class FlyHighError(RuntimeError):
 
 
 # The C ABI this module is written for (FH_ABI_MAJOR / FH_ABI_MINOR in flyhigh.h).
-ABI_MAJOR, ABI_MINOR = 1, 9
+ABI_MAJOR, ABI_MINOR = 1, 11
 
 # The C structs, field for field as in flyhigh.h.
 
@@ -52,7 +53,16 @@ class SessionOptions(Structure):
                 ("fast_render", c_uint32), ("linear_t", c_uint32), ("keep_maps", c_uint32), ("protection_mask", c_uint32),
                 ("tune", c_char_p), ("nearest_source", c_uint32), ("precise_motion", c_uint32),
                 ("precise_budget_ms", c_double), ("precise_iterations", c_uint32), ("skip_refine", c_uint32),
-                ("static_cell", c_uint32), ("reserved", c_uint32)]
+                ("static_cell", c_uint32), ("blend", c_uint32), ("skip_pin", c_uint32), ("contrail", c_uint32)]
+
+
+class GeneratorOptions(Structure):
+    """FhOptions, the options of fh_generator_create."""
+    _fields_ = [("size", c_uint32), ("width", c_uint32), ("height", c_uint32), ("k", c_uint32),
+                ("internal_w", c_uint32), ("internal_h", c_uint32), ("mode", c_uint32), ("repair", c_uint32),
+                ("cadence", c_uint32), ("render_sampling", c_uint32), ("keep_static", c_uint32),
+                ("static_frames", c_uint32), ("static_tolerance", c_uint32), ("fast_render", c_uint32),
+                ("linear_t", c_uint32), ("blend", c_uint32), ("skip_pin", c_uint32), ("contrail", c_uint32)]
 
 
 class StreamOptions(Structure):
@@ -63,7 +73,8 @@ class StreamOptions(Structure):
 
 class WarpOptions(Structure):
     _fields_ = [("size", c_uint32), ("lock_confirm", c_uint32), ("hfov_deg", c_double), ("lock_margin", c_float),
-                ("lock_rel", c_float), ("lock_still", c_float), ("lock_still_rel", c_float)]
+                ("lock_rel", c_float), ("lock_still", c_float), ("lock_still_rel", c_float), ("middles", c_uint32),
+                ("reserved", c_uint32)]
 
 
 class _Classification(Structure):
@@ -171,6 +182,13 @@ def _load():
     f("fh_session_mid_timed", c_int, c_void_p, c_float, c_uint32, POINTER(c_double))
     f("fh_session_warm_up", c_int, c_void_p)
     f("fh_session_report_json", c_int, c_void_p, c_char_p, c_size_t)
+    f("fh_options_init", c_int, POINTER(GeneratorOptions), c_size_t, c_uint32, c_uint32)
+    f("fh_generator_create", c_void_p, c_void_p, c_void_p, POINTER(GeneratorOptions))
+    f("fh_generator_destroy", None, c_void_p)
+    f("fh_generator_warmup", c_int, c_void_p)
+    f("fh_generator_push", c_int, c_void_p, POINTER(c_uint8), c_size_t, c_uint32)
+    f("fh_generator_push_at", c_int, c_void_p, POINTER(c_uint8), c_size_t, POINTER(c_float), c_size_t)
+    f("fh_generator_pop", c_int, c_void_p, POINTER(c_uint8), c_size_t, POINTER(c_float), POINTER(c_int))
     f("fh_stream_options_init", c_int, POINTER(StreamOptions), c_size_t)
     f("fh_warp_options_init", c_int, POINTER(WarpOptions), c_size_t)
     f("fh_stream_set_warp_options", c_int, c_void_p, c_void_p, POINTER(WarpOptions))
@@ -265,6 +283,8 @@ def _bytes(data) -> tuple:
 _BACKENDS = {"auto": 0, "vulkan": 1, "dx12": 2, "metal": 3, "gl": 4}
 _PRECISION = {"auto": 0, "f16": 1, "f32": 2}
 _RENDER = {"model": 0, "bilinear": 1, "bicubic": 2}
+_BLEND = {"fh_v1": 0, "decisive": 1, "soft": 2}
+_CONTRAIL = {"mouse": 0, "on": 1, "off": 2}
 _MODE = {"realtime": 0, "video": 1}
 _KIND = {0: "motion", 1: "cut", 2: "hold"}
 _KIND_CODE = {v: k for k, v in _KIND.items()}
@@ -364,6 +384,7 @@ def _session_options(width: int, height: int, internal=None, k: Optional[int] = 
                      protection_mask: bool = False, nearest_source: Optional[bool] = None,
                      precise_motion=None, precise_budget_ms: Optional[float] = None,
                      precise_iterations: Optional[int] = None, refine: Optional[bool] = None,
+                     blend: Optional[str] = None, pin: Optional[bool] = None, contrail: Optional[str] = None,
                      tune: Optional[str] = None) -> SessionOptions:
     o = _options(_load().fh_session_options_init, SessionOptions, width, height)
     if internal == "frame":
@@ -397,6 +418,12 @@ def _session_options(width: int, height: int, internal=None, k: Optional[int] = 
         o.precise_iterations = int(precise_iterations)
     if refine is not None:
         o.skip_refine = int(not refine)
+    if blend is not None:
+        o.blend = _BLEND[blend]
+    if pin is not None:
+        o.skip_pin = int(not pin)
+    if contrail is not None:
+        o.contrail = _CONTRAIL[contrail]
     o._tune = tune.encode() if tune else None
     o.tune = o._tune
     return o
@@ -404,10 +431,12 @@ def _session_options(width: int, height: int, internal=None, k: Optional[int] = 
 
 class Session:
     """The plans of a model for one frame size: Session(engine, model, width, height, internal="auto"|"frame"|(w, h),
-    k=None (0 = auto), repair=None, render="model"|"bilinear"|"bicubic", static_protection=None|True|False|{"frames", "tolerance", "cell"},
+    k=None (0 = auto), repair=None, render="model"|"bilinear"|"bicubic",
+    static_protection=None|True|False|{"frames", "tolerance", "cell"},
     fast_render=False, linear_t=False, keep_maps=False, protection_mask=False, nearest_source=None,
-    precise_motion=None|True|False|"auto", precise_budget_ms=None, precise_iterations=None, refine=None, tune=None); None keeps the
-    library's default (FH_NEAR / FH_PRECISE in the environment)."""
+    precise_motion=None|True|False|"auto", precise_budget_ms=None, precise_iterations=None, refine=None,
+    blend=None|"fh_v1"|"decisive"|"soft", pin=None, contrail=None|"mouse"|"on"|"off", tune=None); None keeps the
+    library's default (FH_NEAR / FH_PRECISE / FH_BLEND / FH_PIN / FH_CONTRAIL in the environment)."""
 
     def __init__(self, engine: Engine, model: Model, width: int, height: int, **options):
         self._o = _session_options(width, height, **options)
@@ -466,6 +495,92 @@ class Session:
     def close(self):
         if getattr(self, "_h", None):
             _load().fh_session_destroy(self._h)
+            self._h = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+    def __del__(self):
+        self.close()
+
+
+class Generator:
+    """The CPU convenience: source frames in, the frames to display out, in order, each as RGBA8 bytes; GPU hosts use
+    the Stream. Generator(engine, model, width, height, mode="realtime"|"video", cadence=False,
+    internal="auto"|"frame"|(w, h), k=None (0 = auto), repair=None, render="model"|"bilinear"|"bicubic",
+    static_protection=None|True|False|{"frames", "tolerance"}, fast_render=False, linear_t=False,
+    blend=None|"fh_v1"|"decisive"|"soft", pin=None, contrail=None|"mouse"|"on"|"off"); None keeps the library's
+    default. push and push_at return the frames they queued as (rgba, phase, real) tuples."""
+
+    def __init__(self, engine: Engine, model: Model, width: int, height: int, mode: str = "realtime",
+                 cadence: bool = False, internal=None, k: Optional[int] = None, repair: Optional[int] = None,
+                 render: str = "model", static_protection=None, fast_render: bool = False, linear_t: bool = False,
+                 blend: Optional[str] = None, pin: Optional[bool] = None, contrail: Optional[str] = None):
+        lib = _load()
+        o = _options(lib.fh_options_init, GeneratorOptions, width, height)
+        o.mode = _MODE[mode]
+        o.cadence = int(cadence)
+        if internal == "frame":
+            o.internal_w, o.internal_h = width, height
+        elif internal not in (None, "auto"):
+            o.internal_w, o.internal_h = int(internal[0]), int(internal[1])
+        if k is not None:
+            o.k = k
+        if repair is not None:
+            o.repair = repair
+        o.render_sampling = _RENDER[render]
+        if static_protection is False:
+            o.keep_static = 0
+        elif static_protection:
+            o.keep_static = 1
+            if isinstance(static_protection, dict):
+                o.static_frames = int(static_protection.get("frames", o.static_frames))
+                o.static_tolerance = int(static_protection.get("tolerance", o.static_tolerance))
+        o.fast_render = int(fast_render)
+        o.linear_t = int(linear_t)
+        if blend is not None:
+            o.blend = _BLEND[blend]
+        if pin is not None:
+            o.skip_pin = int(not pin)
+        if contrail is not None:
+            o.contrail = _CONTRAIL[contrail]
+        self.width, self.height = width, height
+        self._e = engine
+        self._h = lib.fh_generator_create(engine._h, model._h, byref(o))
+        if not self._h:
+            raise _error()
+        self._out = (c_uint8 * (width * height * 4))()
+
+    def warmup(self) -> int:
+        """Pushes until the first that queues frames: 1 in realtime (the source frame itself), 3 in video."""
+        return _check(_load().fh_generator_warmup(self._h))
+
+    def _pop_all(self) -> list:
+        lib, frames = _load(), []
+        phase, real = c_float(), c_int()
+        while _check(lib.fh_generator_pop(self._h, self._out, len(self._out), byref(phase), byref(real))) == 1:
+            frames.append((bytes(self._out), phase.value, bool(real.value)))
+        return frames
+
+    def push(self, rgba, factor: int = 2) -> list:
+        """One source frame; factor 2 = one in-between per source frame."""
+        arr, n = _bytes(rgba)
+        _check(_load().fh_generator_push(self._h, arr, n, factor))
+        return self._pop_all()
+
+    def push_at(self, rgba, phases: Sequence[float]) -> list:
+        """Realtime: one source frame and the in-betweens at the given phases in (0, 1), in that order."""
+        arr, n = _bytes(rgba)
+        ph = (c_float * len(phases))(*phases)
+        _check(_load().fh_generator_push_at(self._h, arr, n, ph, len(phases)))
+        return self._pop_all()
+
+    def close(self):
+        if getattr(self, "_h", None):
+            _load().fh_generator_destroy(self._h)
             self._h = None
 
     def __enter__(self):
@@ -602,7 +717,7 @@ class Stream:
 
     def set_warp_options(self, **options) -> None:
         """The camera warp's options with the names of FhWarpOptions (hfov_deg, lock_margin, lock_rel, lock_still,
-        lock_still_rel, lock_confirm), at any time; the ones not given are the defaults."""
+        lock_still_rel, lock_confirm, middles), at any time; the ones not given are the defaults."""
         lib = _load()
         o = _options(lib.fh_warp_options_init, WarpOptions)
         for k, v in options.items():

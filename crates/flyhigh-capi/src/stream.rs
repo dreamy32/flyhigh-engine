@@ -573,7 +573,8 @@ pub unsafe extern "C" fn fh_stream_set_mouse_captured(s: *mut Stream, captured: 
 }
 
 /// Options for `fh_stream_set_warp_options`; start from `fh_warp_options_init(&o, sizeof o)`. `hfov_deg` the game's
-/// horizontal field of view (10..170, default 106); the lock thresholds as the Rust `WarpOptions`.
+/// horizontal field of view (10..170, default 106); the lock thresholds and `middles` (0, 1) as the Rust `WarpOptions`;
+/// `reserved` 0.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FhWarpOptions {
@@ -584,6 +585,8 @@ pub struct FhWarpOptions {
     pub lock_rel: f32,
     pub lock_still: f32,
     pub lock_still_rel: f32,
+    pub middles: u32,
+    pub reserved: u32,
 }
 
 impl FhWarpOptions {
@@ -596,6 +599,8 @@ impl FhWarpOptions {
             lock_rel: o.lock_rel,
             lock_still: o.lock_still,
             lock_still_rel: o.lock_still_rel,
+            middles: o.middles as u32,
+            reserved: 0,
         }
     }
 
@@ -608,6 +613,7 @@ impl FhWarpOptions {
             lock_still: self.lock_still,
             lock_still_rel: self.lock_still_rel,
             lock_confirm: self.lock_confirm,
+            middles: self.middles != 0,
             ..*base
         }
     }
@@ -636,7 +642,11 @@ pub unsafe extern "C" fn fh_stream_set_warp_options(s: *mut Stream, e: *const En
         }
         let current = *s.warp_options();
         let read = unsafe { options_read(o, FhWarpOptions::from_rust(&current)) };
-        match read.and_then(|o| s.set_warp_options(e.gpu(), o.to_rust(&current)).map_err(|err| err.to_string())) {
+        let checked = read.and_then(|o| match o.reserved {
+            0 => Ok(o),
+            r => Err(format!("FhWarpOptions.reserved is {r}, not 0")),
+        });
+        match checked.and_then(|o| s.set_warp_options(e.gpu(), o.to_rust(&current)).map_err(|err| err.to_string())) {
             Ok(()) => 0,
             Err(err) => {
                 set_err(err);

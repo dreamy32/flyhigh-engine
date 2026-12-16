@@ -38,7 +38,9 @@ fn op_shape(name: &str) -> Option<OpShape> {
         "clamp" => OpShape { numbers: &["lo", "hi"], ..one },
         "warp" | "add" | "mul" | "film_modulate" | "convex_upsample" => shape(2, 1, 0),
         "sad_volume" => OpShape { integers: &["radius"], ..shape(2, 1, 0) },
-        "render_pix" => shape(5, 1, 0),
+        "render_pix" => shape(4, 1, 0),
+        "gmatch" => shape(2, 1, 1),
+        "fill_t" | "contrail_feats" | "contrail_plane" => one,
         "blend_weights" => shape(1, 2, 0),
         _ => return None,
     })
@@ -73,17 +75,53 @@ pub(crate) fn validate(ops: &[Value], tensors: &Map<String, Value>) -> anyhow::R
         for key in need.numbers {
             anyhow::ensure!(op[*key].is_number(), "graph.json: {name}.{key} is not a number");
         }
+        // the builder divides by a stride or a pool size and sizes buffers and loops by the rest; `times` may be "K"
+        for (of, key, lo, hi) in [
+            ("conv", "stride", 1, 2),
+            ("conv2d", "stride", 1, 2),
+            ("avgpool", "k", 1, 64),
+            ("repeat", "times", 1, 64),
+            ("zeros", "ch", 1, 4096),
+            ("sad_volume", "radius", 0, 16),
+        ] {
+            let v = &op[key];
+            if name == of && !v.is_null() && !(key == "times" && v.is_string()) {
+                anyhow::ensure!(
+                    v.as_u64().is_some_and(|v| (lo..=hi).contains(&v)),
+                    "graph.json: {name}.{key} is {v}, not a whole number from {lo} to {hi}"
+                );
+            }
+        }
         match name {
             "repeat" => {
                 let body = op["body"].as_array().ok_or_else(|| anyhow::anyhow!("graph.json: repeat without a body"))?;
                 validate(body, tensors)?;
             }
             "interpolate" if op["size"].as_str() != Some("HW") => {
-                anyhow::ensure!(op["scale"].is_number(), "graph.json: interpolate has neither a size nor a scale");
+                let s = op["scale"].as_f64();
+                anyhow::ensure!(s.is_some(), "graph.json: interpolate has neither a size nor a scale");
+                anyhow::ensure!(
+                    s.is_some_and(|s| (1.0 / 64.0..=64.0).contains(&s)),
+                    "graph.json: interpolate.scale is {}, not from 1/64 to 64",
+                    op["scale"]
+                );
             }
             "conv" | "conv2d" => {
                 let dims = tensors[&weights[0]]["shape"].as_array().map_or(0, Vec::len);
                 anyhow::ensure!(dims >= 2, "graph.json: {name} weight {} has {dims} dimensions", weights[0]);
+            }
+            "convex_upsample" if weights.len() == 2 => {}
+            "fill_t" => {
+                anyhow::ensure!(
+                    op["value"].as_str() == Some("t") || op["value"].is_number(),
+                    "graph.json: fill_t.value is neither \"t\" nor a number"
+                );
+            }
+            "render_pix" if names(op, "in").len() == 4 => {
+                anyhow::ensure!(
+                    op["classes"].as_u64() == Some(4),
+                    "graph.json: render_pix without a residual reads four classes"
+                );
             }
             "film_mlp" | "convex_upsample" => {
                 let fixed: &[&str] = if name == "film_mlp" { &FILM_WEIGHTS } else { &UPSAMPLE_WEIGHTS };
@@ -95,6 +133,180 @@ pub(crate) fn validate(ops: &[Value], tensors: &Map<String, Value>) -> anyhow::R
                 }
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Ops that only format 2 knows.
+const FORMAT_2_OPS: [&str; 4] = ["gmatch", "fill_t", "contrail_feats", "contrail_plane"];
+
+/// What [`validate`] cannot see without following the tensors: every tensor an op reads is a graph input or made
+/// before, it has the channels the op's kernel reads, and the weights have the shapes the builder packs. A graph that
+/// passes builds plans whose kernels read only their own planes. Channels are counted from `A` and `B` (3 each) and the
+/// weight shapes; `t` is read only by `film_mlp`.
+pub(crate) fn check_channels(ops: &[Value], tensors: &Map<String, Value>, format_version: u32) -> anyhow::Result<()> {
+    let mut c: HashMap<String, u64> = HashMap::from([("A".to_string(), 3), ("B".to_string(), 3)]);
+    channels(ops, tensors, format_version, &mut c)?;
+    // the builder takes the render's tensors by these names
+    let last = ops.last().unwrap_or(&Value::Null);
+    let ins = names(last, "in");
+    anyhow::ensure!(
+        last["op"] == "render_pix"
+            && names(last, "out") == ["render"]
+            && ins[..4] == ["A", "B", "flow_tq", "vis_tq"]
+            && (ins.len() == 4 || ins[4..] == ["R_t"]),
+        "graph.json: the last op is not render_pix of A, B, flow_tq, vis_tq (and R_t) into render"
+    );
+    Ok(())
+}
+
+fn dims(tensors: &Map<String, Value>, name: &str) -> Vec<u64> {
+    tensors[name]["shape"].as_array().map_or(Vec::new(), |s| s.iter().filter_map(Value::as_u64).collect())
+}
+
+fn channels(
+    ops: &[Value],
+    tensors: &Map<String, Value>,
+    format_version: u32,
+    c: &mut HashMap<String, u64>,
+) -> anyhow::Result<()> {
+    let count = |n: &str| dims(tensors, n).iter().product::<u64>();
+    for op in ops {
+        let name = op["op"].as_str().unwrap_or_default();
+        let (ins, outs, w) = (names(op, "in"), names(op, "out"), names(op, "w"));
+        let label = format!("graph.json: {name} -> {}", outs.first().map_or("", String::as_str));
+        anyhow::ensure!(
+            format_version >= 2 || !FORMAT_2_OPS.contains(&name),
+            "{label}: the op needs format_version 2, the manifest says {format_version}"
+        );
+        if name == "repeat" {
+            // twice: the second pass reads what the first one carried
+            let body = op["body"].as_array().map_or(&[][..], Vec::as_slice);
+            channels(body, tensors, format_version, c)?;
+            channels(body, tensors, format_version, c)?;
+            continue;
+        }
+        if name != "film_mlp" {
+            for n in &ins {
+                anyhow::ensure!(c.contains_key(n), "{label}: reads {n}, which no op before it makes");
+            }
+        }
+        let at = |i: usize| ins.get(i).and_then(|n| c.get(n)).copied().unwrap_or(0);
+        let want = |i: usize, n: u64| -> anyhow::Result<()> {
+            anyhow::ensure!(at(i) == n, "{label}: {} has {} channels, the op reads {n}", ins[i], at(i));
+            Ok(())
+        };
+        let out = match name {
+            "copy" | "neg" | "scale" | "clamp" | "affine_out" | "mul_t" | "interpolate" | "avgpool" | "zeros_like" => {
+                at(0)
+            }
+            "fill_t" | "contrail_plane" => 1,
+            "luma" | "luma_grad" => {
+                want(0, 3)?;
+                1
+            }
+            "conv" | "conv2d" => {
+                let sh = dims(tensors, &w[0]);
+                anyhow::ensure!(
+                    sh.len() == 4 && sh[2..] == [3, 3],
+                    "{label}: weight {} is {sh:?}, a conv weight is [cout, cin, 3, 3]",
+                    w[0]
+                );
+                want(0, sh[1])?;
+                for b in &w[1..if name == "conv" { 3 } else { 2 }] {
+                    anyhow::ensure!(count(b) == sh[0], "{label}: {b} has {} values for {} outputs", count(b), sh[0]);
+                }
+                sh[0]
+            }
+            "concat" => (0..ins.len()).map(at).sum(),
+            "slice" => {
+                let (a, b) = (op["a"].as_u64().unwrap_or(0), op["b"].as_u64().unwrap_or(0));
+                anyhow::ensure!(a < b && b <= at(0), "{label}: channels {a}..{b} of {} with {}", ins[0], at(0));
+                b - a
+            }
+            "zeros" => op["ch"].as_u64().unwrap_or(0),
+            "warp" => {
+                want(1, 2)?;
+                at(0)
+            }
+            "add" | "mul" => {
+                anyhow::ensure!(
+                    at(1) == at(0) || at(1) == 1,
+                    "{label}: {} has {} channels against {} of {}",
+                    ins[1],
+                    at(1),
+                    at(0),
+                    ins[0]
+                );
+                at(0)
+            }
+            "film_mlp" => {
+                anyhow::ensure!(
+                    count(FILM_WEIGHTS[0]) >= 64 && count(FILM_WEIGHTS[1]) >= 64,
+                    "{label}: the first FiLM layer has fewer than 64 units"
+                );
+                let n = count(FILM_WEIGHTS[3]);
+                anyhow::ensure!(count(FILM_WEIGHTS[2]) >= 64 * n, "{label}: {} is short of {n} x 64", FILM_WEIGHTS[2]);
+                n
+            }
+            "film_modulate" => {
+                want(1, 2 * at(0))?;
+                at(0)
+            }
+            "convex_upsample" => {
+                let (wn, bn) = match &w[..] {
+                    [a, b] => (a.as_str(), b.as_str()),
+                    _ => (UPSAMPLE_WEIGHTS[0], UPSAMPLE_WEIGHTS[1]),
+                };
+                let sh = dims(tensors, wn);
+                anyhow::ensure!(
+                    sh == [36, at(0), 3, 3] && count(bn) == 36,
+                    "{label}: {wn} is {sh:?} and {bn} has {} values, the op needs [36, {}, 3, 3] and 36",
+                    count(bn),
+                    at(0)
+                );
+                at(1)
+            }
+            "sad_volume" => {
+                want(0, 1)?;
+                want(1, 1)?;
+                (2 * op["radius"].as_u64().unwrap_or(0) + 1).pow(2)
+            }
+            "render_pix" => {
+                want(0, 3)?;
+                want(1, 3)?;
+                want(2, 4)?;
+                want(3, if op["classes"].as_u64() == Some(4) { 4 } else { 3 })?;
+                if ins.len() > 4 {
+                    want(4, 3)?;
+                }
+                3
+            }
+            "gmatch" => {
+                anyhow::ensure!(
+                    at(0) == at(1) && at(0) <= 64 && at(0) % 4 == 0 && at(0) > 0,
+                    "{label}: features of {} and {} channels, the op takes equal counts, a multiple of 4 up to 64",
+                    at(0),
+                    at(1)
+                );
+                6
+            }
+            "contrail_feats" => {
+                want(0, 4)?;
+                12
+            }
+            "blend_weights" => {
+                want(0, 3)?;
+                for o in &outs {
+                    c.insert(o.clone(), 1);
+                }
+                continue;
+            }
+            _ => 0,
+        };
+        for o in outs {
+            c.insert(o, out);
         }
     }
     Ok(())
@@ -309,8 +521,15 @@ pub(crate) fn frame_carry<'a>(pair: &[Value], rest: impl Iterator<Item = &'a Val
     FrameCarry { skip, pairs }
 }
 
+/// The index of the first op that depends on the phase: the ops before it are the pair stage, run once a pair.
 pub fn mid_start(ops: &[Value]) -> usize {
     ops.iter()
-        .position(|o| o["op"] == "mul_t" || o["op"] == "film_mlp" || names(o, "in").iter().any(|n| n == "t"))
+        .position(|o| {
+            o["op"] == "mul_t"
+                || o["op"] == "film_mlp"
+                || (o["op"] == "fill_t" && o["value"].as_str() == Some("t"))
+                || o["op"] == "contrail_plane"
+                || names(o, "in").iter().any(|n| n == "t")
+        })
         .unwrap_or(ops.len())
 }

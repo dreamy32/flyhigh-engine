@@ -10,8 +10,8 @@ use flyhigh_engine::stream::{
 use flyhigh_engine::warp::WarpOptions;
 use flyhigh_engine::{autotune, format_tune, TimedRun, TuneRequest};
 use flyhigh_engine::{
-    Engine, EngineOptions, Gpu, Internal, Model, PreciseMotion, Precision, RenderSampling, Session, SessionOptions,
-    StaticProtection,
+    Blend, Contrail, Engine, EngineOptions, Gpu, Internal, Model, PreciseMotion, Precision, RenderSampling, Session,
+    SessionOptions, StaticProtection,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -187,6 +187,12 @@ struct SessionOptionsJs {
     #[serde(default)]
     refine: Option<bool>,
     #[serde(default)]
+    blend: Option<String>,
+    #[serde(default)]
+    pin: Option<bool>,
+    #[serde(default)]
+    contrail: Option<String>,
+    #[serde(default)]
     tune: Option<String>,
 }
 
@@ -255,6 +261,23 @@ impl SessionOptionsJs {
         if let Some(r) = self.refine {
             o.refine = r;
         }
+        o.blend = match self.blend.as_deref() {
+            None => o.blend,
+            Some("fh_v1") => Blend::FhV1,
+            Some("decisive") => Blend::Decisive,
+            Some("soft") => Blend::Soft,
+            Some(b) => return Err(JsValue::from_str(&format!("blend '{b}' is not fh_v1, decisive or soft"))),
+        };
+        if let Some(p) = self.pin {
+            o.pin = p;
+        }
+        o.contrail = match self.contrail.as_deref() {
+            None => o.contrail,
+            Some("mouse") => Contrail::Mouse,
+            Some("on") => Contrail::On,
+            Some("off") => Contrail::Off,
+            Some(c) => return Err(JsValue::from_str(&format!("contrail '{c}' is not mouse, on or off"))),
+        };
         o.tune = self.tune.as_deref().filter(|t| !t.is_empty()).and_then(flyhigh_engine::tune_table_from);
         o.validate().map_err(err)?;
         Ok(o)
@@ -777,8 +800,9 @@ impl FhStream {
         self.inner.borrow_mut().set_mouse_captured(captured);
     }
 
-    /// The camera warp's options (`{ hfovDeg, lockMargin, lockRel, lockStill, lockStillRel, lockConfirm }`, camelCase or
-    /// snake_case; the ones not given are the defaults), at any time: before the first `mouse` they wait for it.
+    /// The camera warp's options (`{ hfovDeg, lockMargin, lockRel, lockStill, lockStillRel, lockConfirm, middles }`,
+    /// camelCase or snake_case; the ones not given are the defaults), at any time: before the first `mouse` they wait
+    /// for it.
     #[wasm_bindgen(js_name = setWarpOptions)]
     pub fn set_warp_options(&self, options: JsValue) -> Result<(), JsValue> {
         let o: WarpOptions = from_js_snake(&options, "warp options")?;

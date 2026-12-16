@@ -14,29 +14,37 @@
       "dtype": "f16",
       "files": ["graph.json", "flyhighfg.json", "flyhighfg.bin"],
       "weights_license": "CC-BY-NC-4.0",
-      "parity_fixture": "fixtures/v6s",
-      "shipped": true
+      "use": "the default of the load calls and the examples"
     },
     {
-      "id": "flyhighfg-v6p",
-      "name": "FlyHighFG v6p",
+      "id": "flyhighfg2",
+      "dir": "flyhighfg2",
+      "name": "FlyHighFG2",
       "task": "interpolation",
-      "note": "shipped through 0.14.0 (its release archives carry it)",
-      "shipped": false
+      "train_step": 60000,
+      "params": 768188,
+      "k_range": [1, 2],
+      "default_k": 1,
+      "render_sampling": "bicubic",
+      "dtype": "f16",
+      "files": ["graph.json", "flyhighfg.json", "flyhighfg.bin"],
+      "weights_license": "CC-BY-NC-4.0",
+      "use": "realtime (games) and video"
     },
     {
-      "id": "flyhighfg-v5",
-      "name": "FlyHighFG v5",
+      "id": "flyhighfg2s",
+      "dir": "flyhighfg2s",
+      "name": "FlyHighFG2s",
       "task": "interpolation",
-      "note": "earlier checkpoint; +0.1 dB PSNR on anime and CS2 against the shipped model, -0.9 dB on natural video; release asset, not in git",
-      "shipped": false
-    },
-    {
-      "id": "flyhighfg-v7x",
-      "name": "FlyHighFG v7x",
-      "task": "extrapolation",
-      "note": "predicts frames ahead (the desktop insert mode, phases up to t = 3); release asset, not in git",
-      "shipped": false
+      "train_step": 200000,
+      "params": 245314,
+      "k_range": [1, 2],
+      "default_k": 1,
+      "render_sampling": "bicubic",
+      "dtype": "f16",
+      "files": ["graph.json", "flyhighfg.json", "flyhighfg.bin"],
+      "weights_license": "CC-BY-NC-4.0",
+      "use": "games and video where FlyHighFG2 does not fit the GPU"
     }
   ]
 }

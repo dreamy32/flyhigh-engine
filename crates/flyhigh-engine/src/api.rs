@@ -50,7 +50,8 @@ impl Engine {
     }
     pub fn from_parts(gpu: Gpu, blob: Blob, graph: &Value) -> Result<Engine> {
         let ops: Vec<Value> = graph["ops"].as_array().context("graph.json: no ops")?.clone();
-        Ok(Engine { gpu: Rc::new(gpu), blob: Rc::new(blob), ops: Rc::new(ops) })
+        let model = Model::from_parts(blob, ops)?;
+        Ok(Engine { gpu: Rc::new(gpu), blob: model.shared_blob(), ops: model.shared_ops() })
     }
     /// The same device and model as a `crate::Engine` and a `crate::Model` (shared, not copied).
     pub fn from_core(engine: &crate::Engine, model: &Model) -> Engine {
@@ -80,7 +81,7 @@ pub struct Options {
     pub width: u32,
     pub height: u32,
     /// fine-flow iterations, 1..3; 0 (default) = auto, as a Session runs it: two, or one on the coarse level of precise
-    /// motion
+    /// motion, and at most the model's `default_K`
     pub k: u32,
     /// network resolution ("rung"); None = the frame size. Default: `default_internal` (480-line rung above 960 px).
     /// Keep it <= ~540p-equivalent: the model is scale-specific
@@ -108,6 +109,12 @@ pub struct Options {
     pub linear_t: bool,
     /// the residual head of the t-dependent network (default on): `SessionOptions::refine`
     pub refine: bool,
+    /// realtime: `SessionOptions::blend` (default FH_V1)
+    pub blend: crate::Blend,
+    /// realtime with fast_render: `SessionOptions::pin` (default on)
+    pub pin: bool,
+    /// realtime: `SessionOptions::contrail` (default mouse, here the same as on: a Generator has no camera warp)
+    pub contrail: crate::Contrail,
     /// persisted autotune table for this frame size ("" = default kernel routing)
     pub tune: String,
 }
@@ -141,6 +148,9 @@ impl Options {
             fast_render: false,
             linear_t: false,
             refine: true,
+            blend: crate::options::blend_default(),
+            pin: crate::options::pin_default(),
+            contrail: crate::options::contrail_default(),
             tune: String::new(),
         }
     }
@@ -173,6 +183,9 @@ impl Options {
             precise_iterations: crate::options::PRECISE_ITERATIONS,
             refine: self.refine,
             static_half: false,
+            blend: self.blend,
+            pin: self.pin,
+            contrail: self.contrail,
         }
     }
 }
@@ -212,7 +225,11 @@ impl Generator {
         anyhow::ensure!(opts.width >= 64 && opts.height >= 64, "frame size too small");
         let gpu = &engine.gpu;
         let tune = crate::tune_table_from(&opts.tune);
-        let mut gen = GenTex::new(gpu, &engine.blob, &engine.ops, opts.tex_options(), tune.as_ref())?;
+        let mut to = opts.tex_options();
+        if opts.k == 0 {
+            to.k = engine.blob.default_k.map_or(to.k, |d| to.k.min(d));
+        }
+        let mut gen = GenTex::new(gpu, &engine.blob, &engine.ops, to, tune.as_ref())?;
         for _ in 0..IN_RING {
             gen.add_input(gpu);
         }
@@ -309,8 +326,23 @@ impl Generator {
     /// interval that starts two frames back (one frame of lookahead), nothing until the warm-up is over.
     pub fn push(&mut self, engine: &Engine, rgba: &[u8], factor: u32) -> Result<Vec<OutFrame>> {
         anyhow::ensure!(rgba.len() == (self.opts.width * self.opts.height * 4) as usize, "frame size mismatch");
-        let gpu = &engine.gpu;
         let factor = factor.max(1);
+        let phases: Vec<f32> = (1..factor).map(|i| i as f32 / factor as f32).collect();
+        self.push_phases(engine, rgba, &phases)
+    }
+
+    /// Realtime: push the next source frame and generate the in-betweens of (prev, this) at `phases`, each in (0, 1),
+    /// in the order given, then this frame. For hosts that place frames on their own clock, such as a display's refresh
+    /// times between two source frames' present times.
+    pub fn push_at(&mut self, engine: &Engine, rgba: &[u8], phases: &[f32]) -> Result<Vec<OutFrame>> {
+        anyhow::ensure!(self.opts.mode == Mode::Realtime, "push_at is realtime only");
+        anyhow::ensure!(phases.iter().all(|t| *t > 0.0 && *t < 1.0), "phases must lie in (0, 1)");
+        self.push_phases(engine, rgba, phases)
+    }
+
+    fn push_phases(&mut self, engine: &Engine, rgba: &[u8], phases: &[f32]) -> Result<Vec<OutFrame>> {
+        anyhow::ensure!(rgba.len() == (self.opts.width * self.opts.height * 4) as usize, "frame size mismatch");
+        let gpu = &engine.gpu;
         let (w, h) = (self.opts.width, self.opts.height);
         let slot = self.next_slot;
         self.next_slot = (self.next_slot + 1) % IN_RING;
@@ -337,8 +369,7 @@ impl Generator {
         match self.opts.mode {
             Mode::Realtime => {
                 if info.ready {
-                    for i in 1..factor {
-                        let t = i as f32 / factor as f32;
+                    for &t in phases {
                         if let Some(v) = self.synth(gpu, t)? {
                             out.push(OutFrame { rgba: v, phase: t, real: false });
                         }
@@ -354,8 +385,7 @@ impl Generator {
                     Some(v) => out.push(OutFrame { rgba: v, phase: 0.0, real: false }),
                     None => out.push(OutFrame { rgba: self.frames[0].clone(), phase: 0.0, real: true }),
                 }
-                for i in 1..factor {
-                    let t = i as f32 / factor as f32;
+                for &t in phases {
                     if let Some(v) = self.synth(gpu, t)? {
                         out.push(OutFrame { rgba: v, phase: t, real: false });
                     }

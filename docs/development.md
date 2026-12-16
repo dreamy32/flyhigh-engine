@@ -7,10 +7,10 @@ cargo build --release          # engine (crates/flyhigh-engine), C library (flyh
 sh tools/build_web.sh          # browser module (crates/flyhigh-web) into examples/web/pkg, wasm-bindgen 0.2.129 (Cargo.lock)
 ```
 
-`examples/web/pkg/` is not in git: build it after any change to the engine or `shaders/` (CI publishes it as the `web-pkg`
-artifact). Serve the repository root (`python -m http.server 8765 --bind 127.0.0.1`) and open `examples/web/parity.html`
-(the byte path in the browser, parity against a native `ref.png`) or `examples/examples/web/parity.html` (the reference host:
-a video element through the Stream and the Pacer).
+`examples/web/pkg/` is not in git: build it after any change to the engine or `shaders/` (CI publishes it as the
+`web-pkg` artifact). Serve the repository root (`python -m http.server 8765 --bind 127.0.0.1`) and open
+`examples/web/parity.html` (the byte path in the browser, parity against a native `ref.png`) or
+`examples/web/index.html` (the reference host: a video element through the Stream and the Pacer).
 
 ## CLI (`target/release/flyhigh-dev`)
 
@@ -28,22 +28,26 @@ the options.
 | `texbench W H [--internal WxH] [--fast] [--linear] [--static] [--json]` | GPU time of the pair stage and of one generated frame on the texture path |
 | `phases <video> [--factor 4] [--max 240] [--fast] [--linear]` | PSNR per generated phase against the dropped frames of a high-frame-rate video |
 | `replay <trace.json>` | a recorded host trace through the Pacer: what it would present and generate, per second |
+| `classify <video> [--from S] [--seconds S] [--cadence] [--out file]` | every pair of a video through the Stream's classifier, one JSON line per pair |
 | `options-doc [path] [--check]` | writes `docs/options.md` from the option declarations (`#[derive(Options)]`); `--check` exits 1 when the file is stale, which CI runs |
 
-`flyhigh-player <input> [factor=2] [realtime|video] [cadence] [repair=1] [k=1] [IWxIH] [fps=auto] [seconds=N]` plays
-any ffmpeg input in a window through the texture-path generator.
+`flyhigh-player <input> [mode=auto|2..8|hz|target:N] [hz=N] [realtime|video] [cadence] [repair=1] [k=1] [IWxIH]
+[fps=N] [seconds=N] [trace=file]` plays any ffmpeg input in a window through the Stream and the Pacer.
 
 The model directory is `FH_MODEL_DIR`, else `models/` of this repo.
 
 ## Developer environment variables
 
-Read only by the CLI tools and the kernel builders; library hosts set options through the APIs instead
-([options.md](options.md)).
+The CLI tools read all of them; library hosts set options through the APIs instead ([options.md](options.md)). A
+library host reads the `EngineOptions` ones only when it calls `EngineOptions::from_env`, but the library itself reads
+the others in any host: `FH_COOP_ANY`, the rows from `FH_STILL` down, and the variables that change an option's default
+(`FH_BLEND`, `FH_CONTRAIL`, `FH_PIN`, `FH_MOUSE_MIDDLE`, `FH_NEAR`, `FH_PRECISE`; options.md names them in the option's
+row).
 
 | Variable | Effect |
 |---|---|
 | `FH_MODEL_DIR=<dir>` | model to load (`graph.json`, `flyhighfg.json`, `flyhighfg.bin`) |
-| `FH_FIXTURES=<dir>` | parity golden for the loaded model (default: the shipped model's, `parity_fixture` in `models/models.json`, today `fixtures/v6s`) |
+| `FH_FIXTURES=<dir>` | parity golden for the loaded model (default: `fixtures/flyhighfg`, FlyHighFG's, whatever `FH_MODEL_DIR` says) |
 | `FH_BACKEND=vulkan\|dx12\|metal\|gl` | `EngineOptions::backend` |
 | `FH_PRECISION=f16\|f32` | `EngineOptions::precision` |
 | `FH_ADAPTER=<selector>` | `EngineOptions::adapter` |
@@ -55,6 +59,7 @@ Read only by the CLI tools and the kernel builders; library hosts set options th
 | `FH_NO_AUTOTUNE=1` | `EngineOptions::autotune = false` |
 | `FH_GMHS=0\|1\|2` | repair level of `frames` / `bench` sessions (default 0) |
 | `FH_CUBIC=0\|1` | render sampler of CLI sessions (default: the manifest's) |
+| `FH_STILL=0` | the exact render (Session, Stream realtime) without its still test, for comparisons |
 | `FH_TUNE_VERBOSE=1` | print every autotune decision |
 | `FH_TRY_ALL=1` | also time the kernels that never won on the RTX 5090 (direct64, tiledm32, and tiled8p on GPUs with tensor cores) |
 | `FH_NO_WINO=1` | leave the Winograd candidates out of the autotune |
@@ -68,56 +73,51 @@ Read only by the CLI tools and the kernel builders; library hosts set options th
 
 ## Parity fixtures
 
-The kernel fixtures (`fixtures/kernels/`) and the full-graph golden dumps (`fixtures/v5/`, `fixtures/v6p/`, `fixtures/v6s/`) are produced by
-the export scripts of the research repo and are not in git; without them the self-tests print SKIPPED. Each golden
-belongs to one checkpoint: run it with the matching model, e.g. with a local copy of the v5 model in `models_v5/`,
-`FH_MODEL_DIR=models_v5 FH_FIXTURES=fixtures/v5 flyhigh-dev` (73 dB render PSNR on both kernel paths).
-The shipped model checks with `FH_FIXTURES=fixtures/v6s flyhigh-dev`. A golden records its render
-sampler in `parity.json` (`render_sampling`, absent = bilinear) and the parity test renders with that sampler; dump one with
-`python runtime/gen_parity_fixture.py <fixture> <K> <checkpoint> <bilinear|bicubic>` in the research repo.
+The kernel fixtures (`fixtures/kernels/`) and the full-graph golden dumps (one directory per model under `fixtures/`)
+are dumped from PyTorch by tooling that is not in this repository, and are not in git; without them the self-tests
+print SKIPPED. Each golden belongs to one checkpoint: run it with the matching model,
+`FH_MODEL_DIR=<model> FH_FIXTURES=fixtures/<golden> flyhigh-dev` (expect render PSNR >= 50 dB against PyTorch;
+[platforms.md](platforms.md) has the measured values). Without `FH_FIXTURES` the golden is `fixtures/flyhighfg`, the
+one of FlyHighFG (`models/`). A golden records its render sampler in `parity.json` (`render_sampling`, absent =
+bilinear) and the parity test renders with that sampler.
 
 ## Quality regression
 
 `quality` scores the generated middle frame of every triplet in a set directory (`manifest.json` with `{set, name}`
 entries, files `<set>/<name>_1.png`, `_2.png`, `_3.png`) against the real middle frame. The compare sets of
-`web/compare/sets/` (not in git) hold 84 triplets: 36 CS2, 28 natural video, 20 anime.
-`bench/quality_baseline.json` is the shipped model on those sets, k = 1, default internal size:
-
-| Set | PSNR |
-|---|---|
-| anime (atd) | 31.65 dB |
-| CS2 | 29.27 dB |
-| natural | 38.22 dB |
+`web/compare/sets/` are not in git; `bench/quality_baseline.json` is FlyHighFG (`models/`) on them, k = 1, default
+internal size.
 
 ```
 target/release/flyhigh-dev quality web/compare/sets --baseline bench/quality_baseline.json
 ```
 
 It fails when a set mean drops by more than 0.05 dB or one triplet by more than 0.5 dB. Results are identical on the
-tensor-core and portable kernel paths. After a deliberate change (a new model), write a new baseline with `save=`.
+tensor-core and portable kernel paths. After a deliberate change (a new model), write a new baseline with `--save`.
 
 ## Performance baseline
 
 `python tools/baseline.py` records this GPU's numbers into `bench/baselines/<gpu>.json` (texbench on every kernel class
-and backend the GPU offers, the quality means, the parity, the wasm size); `--check` compares a fresh run with the
+and backend the GPU offers, the quality means, the parity); `--check` compares a fresh run with the
 committed file and exits 1 when a pair or mid time is more than 3% slower, a set mean more than 0.05 dB lower or the
 parity more than 0.1 dB lower. Run it before an engine commit that touches kernels or plans; CI runs `--check --quick`
 on lavapipe for the structure. Details in [bench/README.md](../bench/README.md).
 
 ## Golden plans
 
-`crates/flyhigh-engine/tests/golden_plans.rs` builds the plans of a fixed set of sessions (realtime at 720p and 1080p, fast render, static
-protection, repair 0 / 1 / 2, k = 2, video mode with cadence, the CPU path) with autotune off and compares
-`plan_dump` (pipeline, workgroups, what every binding is, the parameter words of each step) with
-`tests/golden/<config>.<class>.txt`; the class is the kernel set: `tc-f16`, `portable-f16`, `portable-f32`. Any
-accidental change to a plan's structure (a dropped step, another kernel, a new buffer size) fails the test on any
+`crates/flyhigh-engine/tests/golden_plans.rs` builds the plans of a fixed set of sessions of FlyHighFG (`models/`:
+realtime at 720p and 1080p, fast render, static protection, repair 0 / 1 / 2, k = 2, video mode with cadence, the CPU
+path), FlyHighFG2 (the realtime defaults at 720p, and at 1080p with precise motion) and FlyHighFG2s (the realtime
+defaults at 1080p, the exact render at 720p) with autotune off and compares `plan_dump` (pipeline, workgroups, what
+every binding is, the parameter words of each step) with `tests/golden/<config>.<class>.txt`; the class is the kernel
+set: `tc-f16`, `portable-f16`, `portable-f32`. Any accidental change to a plan's structure (a dropped step, another kernel, a new buffer size) fails the test on any
 GPU, lavapipe included. After a deliberate change regenerate with
 `FH_UPDATE_GOLDENS=1 cargo test --release --test golden_plans -- --ignored`. A missing golden for a class is skipped,
 except `portable-f32`, which every device can build.
 
 ## Conventions worth knowing
 
-- Tensors are f16 `[C][H][W]`; images enter the network in BGR order (the training order), see `shaders/rgba_in.wgsl`.
+- Tensors are f16 `[C][H][W]`; images enter the network in BGR order, see `shaders/rgba_in.wgsl`.
 - Plans are static: buffers, uniforms and bind groups are built once; a frame records the plan into one command
   buffer. Anything built per frame (a uniform buffer, a bind group) is a garbage-collected object in the browser:
   cache it per slot instead (`SessionExt::tex_in_cached`, `CadenceScratch::cached`).
