@@ -18,7 +18,8 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, name: windows-x86_64, lib: flyhigh.dll, implib: flyhigh.dll.lib }
-          - { os: ubuntu-latest, name: linux-x86_64, lib: libflyhigh.so }
+          # an older release than the newest: the library asks for the glibc it was built with
+          - { os: ubuntu-22.04, name: linux-x86_64, lib: libflyhigh.so }
           - { os: macos-latest, name: macos-arm64, lib: libflyhigh.dylib }
     runs-on: ${{ matrix.os }}
     steps:

@@ -5,6 +5,16 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-17
+
+### Fixed
+
+- Every generated frame came out black on the fast render with precise motion where the frame's height, padded to 32,
+  was 864, 1056 or 1568: a maximized window of 1920 x 1032, a 1680 x 1050 display, a 1536 x 864 or 2560 x 1552 picture
+  (since 0.20.0; the heights may differ on other GPUs). The downscale to the network's size found the input rows of a
+  tile and of a pixel apart, the two could round to different rows, and the row past the tile divided by zero.
+- The Linux library of the release asked for glibc 2.43 and did not load on Ubuntu 24.04; it is built on 22.04 now.
+
 ## [0.23.0] - 2026-12-16
 
 ### Added

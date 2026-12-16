@@ -707,3 +707,34 @@ fn the_mouse_gate_drops_the_bend_on_a_large_move() {
     assert!(bent > 1.0, "the bend shows while the gate is off: {bent:.3}");
     assert!(gated < 0.25 * bent, "16 px of a 192-line frame is past the gate: {gated:.3} of {bent:.3}");
 }
+
+// tex_down_sep.wgsl finds a tile's rows and a pixel's rows apart, and at some ratios (padded heights of 864, 1056 and
+// 1568 to 800 lines) a bound is exactly whole: one row too many there, never filled, made the whole frame black
+#[test]
+#[ignore = "requires a GPU"]
+fn no_frame_height_turns_the_fast_render_black() {
+    let e = engine();
+    let gpu = &e.gpu;
+    for h in (26..=51).map(|n| n * 32) {
+        let mut o = TexOptions { blend: crate::Blend::Soft, pin: false, ..TexOptions::new(128, h) };
+        o.fast_render = true;
+        o.linear_t = true;
+        o.keep_static = false;
+        // repair keeps the network's input at its own size, as precise motion does
+        o.repair = 1;
+        (o.iw, o.ih) = (64, 800);
+        let mut g = GenTex::new(gpu, &e.blob, &e.ops, o, None).unwrap();
+        let still = pan_picture(128, h, 0);
+        for slot in 0..2 {
+            g.add_input(gpu);
+            write(gpu, &g, slot, &still);
+        }
+        g.add_output(gpu);
+        g.push_slot(gpu, 0).unwrap();
+        g.push_slot(gpu, 1).unwrap();
+        assert!(g.generate(gpu, 0.5, 0).unwrap());
+        let out = pixels(gpu, &g.outs[0].0);
+        let off = out.iter().zip(&still).map(|(p, q)| f64::from(p.abs_diff(*q))).sum::<f64>() / out.len() as f64;
+        assert!(off < 8.0, "{h} lines: a still picture comes out {off:.1} levels off");
+    }
+}

@@ -43,13 +43,15 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     let ox = ox0 + lid.x; let oy = oy0 + lid.y;
     if (ox >= p.ow || oy >= p.oh) { return; }
     let sy = span(oy, sh, fsh, p.ih);
-    var acc = vec3<f32>(0.0); var norm = 0.0; var nx = 1.0;
-    for (var y = i32(sy.x); y < i32(sy.y); y++) {
+    var acc = vec3<f32>(0.0); var norm = 0.0;
+    // within the tile's rows: where a bound is exactly whole, the compiler may round it here and for the tile above
+    // one row apart, and the row past them was never filled
+    for (var y = max(i32(sy.x), y_lo); y < min(i32(sy.y), y_hi); y++) {
         let wy = max(0.0, 1.0 - abs((f32(y) + 0.5 - sy.z) / fsh));
         let a = across[u32(y - y_lo) * TW + lid.x];
-        acc += a.rgb * wy; norm += wy; nx = a.w;
+        acc += a.rgb * wy; norm += a.w * wy;
     }
-    let v = acc / (norm * nx);
+    let v = acc / norm;
     let plane = p.oh * p.ow; let o = oy * p.ow + ox;
     outp[o] = f16(v.b); outp[plane + o] = f16(v.g); outp[2u * plane + o] = f16(v.r);
 }
