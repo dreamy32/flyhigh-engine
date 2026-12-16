@@ -179,15 +179,16 @@ impl InputCalibrator {
         if pairs.len() < 30 {
             return;
         }
-        // the lag by correlation over all pairs: a robust fit drops what a wrong lag misses, so it cannot rank lags
-        let y: Vec<f64> = winsorized(&pairs.iter().map(|p| p.sx).collect::<Vec<_>>());
-        let mut best: Option<(f64, f64)> = None; // (|r|, lag)
+        // the lag with the smallest sum of absolute errors over all pairs: a fit that drops outliers cannot rank lags
+        // (it drops what a wrong lag misses), and clipping the shifts clips the flicks, which tell the lag
+        let y: Vec<f64> = pairs.iter().map(|p| p.sx).collect();
+        let mut best: Option<(f64, f64)> = None; // (error, lag)
         let mut lag = 0.0;
         while lag <= self.opts.max_lag_ms {
             let x: Vec<f64> = pairs.iter().map(|p| self.counts_between(p.t0 - lag, p.t1 - lag).0).collect();
-            if let Some(r) = correlation(&x, &y) {
-                if best.is_none_or(|b| r.abs() > b.0) {
-                    best = Some((r.abs(), lag));
+            if let Some(e) = absolute_error(&x, &y) {
+                if best.is_none_or(|b| e < b.0) {
+                    best = Some((e, lag));
                 }
             }
             // a step of zero would never end the search
@@ -195,7 +196,6 @@ impl InputCalibrator {
         }
         let Some((_, lag)) = best else { return };
         let x: Vec<f64> = pairs.iter().map(|p| self.counts_between(p.t0 - lag, p.t1 - lag).0).collect();
-        let y: Vec<f64> = pairs.iter().map(|p| p.sx).collect();
         let Some((r, gx)) = robust_fit(&x, &y) else { return };
         self.state.r = r;
         self.state.lag_ms = lag;
@@ -252,32 +252,22 @@ impl InputCalibrator {
     }
 }
 
-/// Pearson's r of `y` on `x`, None when either is constant or the counts are too few to tell a lag.
-fn correlation(x: &[f64], y: &[f64]) -> Option<f64> {
-    if x.iter().map(|v| v.abs()).sum::<f64>() < 50.0 {
+/// The sum of |y - g x| at the slope g through the origin that makes it smallest (the median of y / x weighted by |x|),
+/// None when the counts are too few to tell a lag.
+fn absolute_error(x: &[f64], y: &[f64]) -> Option<f64> {
+    let total = x.iter().map(|v| v.abs()).sum::<f64>();
+    if total < 50.0 {
         return None;
     }
-    let n = x.len() as f64;
-    let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
-    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
-    for (a, b) in x.iter().zip(y) {
-        sxy += (a - mx) * (b - my);
-        sxx += (a - mx) * (a - mx);
-        syy += (b - my) * (b - my);
-    }
-    (sxx > 1e-9 && syy > 1e-9).then(|| sxy / (sxx * syy).sqrt())
-}
-
-/// `v` clamped to its median +- five median deviations: a cut or a glitch measured as a huge shift would otherwise
-/// decide the correlation alone.
-fn winsorized(v: &[f64]) -> Vec<f64> {
-    let mut s = v.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let med = s[s.len() / 2];
-    let mut d: Vec<f64> = v.iter().map(|x| (x - med).abs()).collect();
-    d.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let k = 5.0 * d[d.len() / 2] + 0.5;
-    v.iter().map(|x| x.clamp(med - k, med + k)).collect()
+    let mut slopes: Vec<(f64, f64)> =
+        x.iter().zip(y).filter(|(a, _)| a.abs() > 1e-9).map(|(a, b)| (b / a, a.abs())).collect();
+    slopes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut weight = 0.0;
+    let g = slopes.iter().find(|s| {
+        weight += s.1;
+        weight >= 0.5 * total
+    })?;
+    Some(x.iter().zip(y).map(|(a, b)| (b - g.0 * a).abs()).sum())
 }
 
 /// Slope through the origin and |r| of `y` on `x`, refitted without residuals over three times the median.

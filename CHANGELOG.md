@@ -78,8 +78,8 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
   own pixel, though the content there stood part of its motion away at the middle, so edges of moving things lagged
   or led. It now reads the motion where that content stood (two more reads of the motion per pixel).
 - The camera warp's calibration took the lag whose robust fit scored best, and a robust fit drops what a wrong lag
-  fails to explain, so it could settle on a wrong lag. The lag now comes from the correlation over all pairs, the gain
-  from a robust fit at that lag.
+  fails to explain, so it could settle on a wrong lag. The lag is now the one with the smallest sum of absolute errors
+  over all pairs, the gain a robust fit at that lag.
 - The camera warp's calibration took mouse input that was not a number into every count after it; such input is now
   dropped.
 - `api::Engine::load` and `from_parts` loaded a model without the checks of `Model::from_dir` (the format version, the

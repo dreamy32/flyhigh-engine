@@ -108,6 +108,44 @@ fn the_calibrator_finds_the_lag_and_the_gain_of_a_mouse_turned_camera() {
     assert!(share_on(&log, 3000.0, 12000.0) > 0.95, "on while playing");
 }
 
+/// A GPU that falls behind leaves source frames without a measured shift (`CameraWarp` has a few readbacks in flight).
+#[test]
+fn the_lag_holds_when_measurements_are_missing() {
+    let counts = play(16.0, (1e9, 1e9)).0;
+    let mut cam = vec![0.0; counts.len() + 1];
+    for i in 0..counts.len() {
+        cam[i + 1] = cam[i] + counts[i] * GAIN;
+    }
+    for every in [1usize, 2, 3, 4] {
+        let mut c = InputCalibrator::new(CalibOptions::default());
+        let (mut next, mut n, mut prev) = (0.0, 0, None::<f64>);
+        let (mut frames, mut off, mut worst) = (0, 0, 0.0f64);
+        for (i, &k) in counts.iter().enumerate() {
+            let t = i as f64;
+            c.mouse(t, k, 0.0);
+            if t < next {
+                continue;
+            }
+            next += 1000.0 / FPS;
+            n += 1;
+            let shown = cam[(t - LAG).max(0.0) as usize];
+            let shift = prev.filter(|_| n % every == 0).map(|p| (shown - p, 0.0));
+            prev = Some(shown);
+            c.frame(t, shift);
+            if t > 4000.0 {
+                frames += 1;
+                match c.shift(t, t) {
+                    Some(s) => worst = worst.max((s.0 - (cam[i + 1] - shown)).abs()),
+                    None => off += 1,
+                }
+            }
+        }
+        eprintln!("1 of {every} measured: worst {worst:.2} px, off for {off} of {frames} frames, {:?}", c.report());
+        assert!(worst < 4.0, "1 of {every} measured: a frame is moved {worst:.1} px too far or too little");
+        assert!(off * 10 < frames, "1 of {every} measured: off for {off} of {frames} frames");
+    }
+}
+
 #[test]
 fn a_released_mouse_turns_the_warp_off_at_once_and_a_menu_without_it_soon() {
     let (_, log) = run(16.0, (8000.0, 10000.0), |t| !(8000.0..10000.0).contains(&t));

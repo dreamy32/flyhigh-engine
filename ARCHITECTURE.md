@@ -578,8 +578,9 @@ far and how late is measured.
   search leaves locked blocks out (otherwise they pull small turns towards zero) and the render keeps their pixels.
 - **Calibration** (`warp::InputCalibrator`, pure logic). The shift between two frames is explained by the mouse
   counts of the same interval moved back by the picture's lag. Over the last two seconds the calibrator searches the
-  lag (0 to 200 ms in 2 ms steps) whose counts correlate best with the shifts of all pairs, then fits pixels per count
-  through the origin at that lag, refitted without outliers (a cut, a mismeasured pair), every 100 ms. The warp turns
+  lag (0 to 200 ms in 2 ms steps) at which the counts explain the shifts with the smallest sum of absolute errors over
+  all pairs, then fits pixels per count through the origin at that lag, refitted without outliers (a cut, a mismeasured
+  pair), every 100 ms. The warp turns
   on when the correlation is above 0.9 and the mouse is captured, and off when it falls below 0.6, at once when the
   host releases the mouse, and after two frames in which the mouse moved and the picture did not (a menu the host did
   not report: up to about the lag plus three frames of a wrong turn, then off).
