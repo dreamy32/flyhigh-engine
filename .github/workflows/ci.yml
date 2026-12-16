@@ -93,7 +93,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release
-      - run: cargo test --release -- --ignored --nocapture
+      - run: cargo test --release --no-fail-fast -- --ignored --nocapture
 
   # Software Vulkan (lavapipe): the GPU tests and the golden plans run on it (f32 class, f16 where it has shader-f16).
   # lavapipe spreads over every core, so 16 of them instead of 4 cut the slowest job.

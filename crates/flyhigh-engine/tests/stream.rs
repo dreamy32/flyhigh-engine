@@ -337,7 +337,8 @@ fn a_dropped_stream_frees_its_gpu_resources_at_once() {
     };
     drop(warmed());
     let before = live();
-    assert!(before.1 > 0, "wgpu counts its memory (the `counters` feature)");
+    // wgpu counts bytes on Vulkan and DX12 only; on Metal the number of buffers is compared
+    assert!(before.1 > 0 || cfg!(target_vendor = "apple"), "wgpu counts its memory (the `counters` feature)");
     for _ in 0..3 {
         drop(open());
         assert_eq!(live(), before, "a stream dropped before its first submission leaves nothing behind");
