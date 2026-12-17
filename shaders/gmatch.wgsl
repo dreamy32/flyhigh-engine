@@ -10,7 +10,9 @@ struct Par { c: u32, h: u32, w: u32, _a: u32, s: f32, _b: u32, _c: u32, _d: u32 
 
 // a workgroup takes QB queries, each over KL lanes with an online softmax per lane, merged at the end; the keys pass
 // through workgroup memory TK at a time as rows of vec4 shared by all QB queries, RS = 17 vec4 apart: at 16 every
-// lane would read the same bank. After the last tile the key memory holds the lanes' states for the merge.
+// lane would read the same bank. A key's cell coordinates come once per tile with its inverse norm (a u32 division
+// for every query and key was the largest cost), and a lane runs its two keys of a tile as independent dot chains.
+// After the last tile the key memory holds the lanes' states for the merge.
 const QB: u32 = 16u;
 const KL: u32 = 16u;
 const TK: u32 = 32u;
@@ -18,6 +20,7 @@ const RS: u32 = 17u;
 var<workgroup> q: array<vec4<f32>, 272>;
 var<workgroup> keys: array<vec4<f32>, 544>;
 var<workgroup> kinv: array<f32, 32>;
+var<workgroup> kxy: array<vec2<f32>, 32>;
 
 fn query(dir: u32, i: u32) -> f32 {
     if (dir == 0u) { return f32(fa[i]); }
@@ -66,19 +69,31 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             var s2 = 0.0;
             for (var j = 0u; j < c4; j++) { let v = keys[li * RS + j]; s2 += dot(v, v); }
             kinv[li] = 1.0 / max(sqrt(s2), 1e-12);
+            let m = m0 + li;
+            kxy[li] = vec2<f32>(f32(m % pp.w), f32(m / pp.w));
         }
         workgroupBarrier();
         if (n < cells) {
-            for (var k = lane; k < tn; k += KL) {
-                var d = 0.0;
-                for (var j = 0u; j < c4; j++) { d += dot(q[qi * RS + j], keys[k * RS + j]); }
-                let l = d * qs * kinv[k];
-                let m = m0 + k;
-                let x = f32(m % pp.w); let y = f32(m / pp.w);
-                if (l > mx) {
-                    let r = exp(mx - l); sum = sum * r + 1.0; ex = ex * r + x; ey = ey * r + y; mx = l;
-                } else {
-                    let e = exp(l - mx); sum += e; ex += e * x; ey += e * y;
+            // a lane's two keys (lane, lane + 16) get independent accumulators: the dot chains overlap, the softmax
+            // updates still run in key order.
+            let k0 = lane; let k1 = lane + KL;
+            var d0 = 0.0; var d1 = 0.0;
+            for (var j = 0u; j < c4; j++) {
+                let qv = q[qi * RS + j];
+                d0 += dot(qv, keys[k0 * RS + j]);
+                d1 += dot(qv, keys[k1 * RS + j]);
+            }
+            for (var t = 0u; t < 2u; t++) {
+                let k = k0 + t * KL;
+                if (k < tn) {
+                    let l = select(d0, d1, t == 1u) * qs * kinv[k];
+                    let xy = kxy[k];
+                    let x = xy.x; let y = xy.y;
+                    if (l > mx) {
+                        let r = exp(mx - l); sum = sum * r + 1.0; ex = ex * r + x; ey = ey * r + y; mx = l;
+                    } else {
+                        let e = exp(l - mx); sum += e; ex += e * x; ey += e * y;
+                    }
                 }
             }
         }

@@ -5,6 +5,12 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+### Changed
+
+- FlyHighFG2's global match takes about a sixth less GPU time, with the same output: each key's cell position is
+  computed once per tile instead of in every comparison, and each lane overlaps the dot products of its two keys. The
+  pair stage is 4 to 13% faster on an RTX 5070 Ti.
+
 ## [0.24.0] - 2026-12-17
 
 ### Added
