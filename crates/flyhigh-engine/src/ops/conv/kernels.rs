@@ -255,8 +255,8 @@ impl Gpu {
     }
     /// Winograd F(4x4,3x3) conv, stride 1: input transform to V `[36][cinp][tiles]`, one GEMM per transform point
     /// against `buildu_wino`'s U (`c.weights`, `c.cinp`, `c.np`), output transform with bias, PReLU and the optional
-    /// residual. A quarter of the multiplies of the direct conv; the f32 V and M cost memory traffic, so the autotuner
-    /// decides per shape. `tm64`: the 64-tile GEMM block. `zero`: input channels known to be zero (skipped in 16s).
+    /// residual. A quarter of the multiplies of the direct conv; V (in the tensor type) and the f32 M cost memory
+    /// traffic, so the autotuner decides per shape. `tm64`: the 64-tile GEMM block. `zero`: input channels known to be zero (skipped in 16s).
     pub fn conv_wino(&self, c: &ConvArgs, tm64: bool, zero: (u32, u32), res: Option<&Tensor>) -> OpOutput {
         debug_assert!(c.stride == 1);
         let (h, w, cin, cout) = (c.x.h, c.x.w, c.cin, c.cout);
@@ -266,14 +266,16 @@ impl Gpu {
         let tiles_p = tiles.div_ceil(tm) * tm;
         let (za, zb) = (zero.0.div_ceil(16), zero.1 / 16);
         let zskip = if zb > za { za | zb << 16 } else { 0 };
-        let v = self.alloc_f32((36 * c.cinp * tiles_p) as usize);
+        let v = self.alloc((36 * c.cinp * tiles_p) as usize);
         let m = self.alloc_f32((36 * cout * tiles_p) as usize);
         self.note_scratch(&v);
         self.note_scratch(&m);
         let out = self.alloc((cout * h * w) as usize);
         debug_assert!(res.is_none_or(|r| r.is_plain() && r.c == cout && r.h == h && r.w == w));
         let resb: &Buffer = res.map(|r| &*r.buf).unwrap_or(&self.ones);
-        let pin: [u32; 8] = [cin, h, w, tw, tiles, tiles_p, c.cinp, zskip];
+        // V in f16 is clamped to its largest finite value (wino4_in.wgsl); 0 = no clamp, the f32 path
+        let vmax: f32 = if self.f32_mode { 0.0 } else { 65504.0 };
+        let pin: [u32; 12] = [cin, h, w, tw, tiles, tiles_p, c.cinp, zskip, vmax.to_bits(), 0, 0, 0];
         let pg: [u32; 8] = [c.cinp, cout, c.np, tiles_p, zskip, 0, 0, 0];
         let pout: [u32; 8] = [cout, h, w, tw, tiles, tiles_p, res.is_some() as u32, 0];
         let s1 = self.compute_step("wino4_in", &[&c.x.buf], bytemuck::bytes_of(&pin), &v, (tiles_p / 64, c.cinp, 1));
