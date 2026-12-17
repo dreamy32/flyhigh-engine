@@ -3,6 +3,15 @@
 Notable changes to the engine, in the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions
 follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## [Unreleased]
+
+### Changed
+
+- The Winograd 3x3 convolutions keep their transformed input tiles in f16 on the f16 path (they were f32), halving
+  the traffic of the transform's largest buffer; the arithmetic is still f32 and the f32 path is unchanged. With
+  FlyHighFG2's precise motion at 1920x1056 on an RTX 5070 Ti, the pair stage and the t-network are 7 to 8% faster;
+  on three 60 fps clips the mean PSNR of the generated middle frames moves by less than 0.005 dB.
+
 ## [0.25.0] - 2026-12-19
 
 ### Added

@@ -608,8 +608,8 @@ Convs are 3x3 implicit GEMMs, f16 in and out, f32 accumulation, bias + PReLU (+ 
   each optionally split along K (`splitk_reduce`) when a layer has too few output tiles to fill the GPU;
 - Winograd F(4x4,3x3) for stride 1, also portable: `wino4_in` transforms 6x6 input patches, `wino_gemm` (128-tile
   blocks) or `wino_gemm64` multiplies once per transform point against weights transformed at build, `wino4_out`
-  transforms back with bias, PReLU and the residual. A quarter of the multiplies of the direct conv, for the f32
-  traffic of the transformed tiles; it wins on most layers wherever FMA throughput is the limit, the GPUs without
+  transforms back with bias, PReLU and the residual. A quarter of the multiplies of the direct conv, for the traffic
+  of the transformed tiles (V in the tensor type, M in f32); it wins on most layers wherever FMA throughput is the limit, the GPUs without
   tensor cores first. Not bit-identical to the GEMM kernels (another summation order).
 
 With autotune, each conv shape of the plan is timed with every applicable candidate (GPU timestamps, min of 15) and
