@@ -253,6 +253,9 @@ pub struct NetOpts {
     pub refine: bool,
     /// static protection on 2 x 2 cells of the frame (`StaticProtection::cell`), the fast render only
     pub static_half: bool,
+    /// FH_Anchor, static protection's part for what the world shows through (anchor_edges.wgsl): with `keep_static` and
+    /// the fast render
+    pub anchor: bool,
     /// the model's fourth visibility class (in place): render flag bit 4
     pub vis4: bool,
 }
@@ -342,6 +345,11 @@ pub fn near_default() -> bool {
 pub fn still_default() -> bool {
     std::env::var("FH_STILL").map_or(true, |v| v.trim() != "0")
 }
+/// Whether static protection holds see-through overlays too (`NetOpts::anchor`): on; FH_ANCHOR=0 turns it off for
+/// comparisons.
+pub fn anchor_default() -> bool {
+    std::env::var("FH_ANCHOR").map_or(true, |v| v.trim() != "0")
+}
 /// The default of `SessionOptions::pin`: on; FH_PIN=0 turns it off for comparisons.
 pub fn pin_default() -> bool {
     std::env::var("FH_PIN").map_or(true, |v| v.trim() != "0")
@@ -382,6 +390,7 @@ impl NetOpts {
             cascade_iters: cascade_for(false, PRECISE_ITERATIONS).1,
             refine: true,
             static_half: false,
+            anchor: anchor_default(),
             vis4: blob.vis4,
         }
     }
@@ -400,6 +409,10 @@ impl NetOpts {
     /// Something protects pixels: the automatic detection, the host's mask or both (the age pass runs).
     pub fn protects(&self) -> bool {
         self.keep_static || self.protection_mask
+    }
+    /// FH_Anchor runs: its contours raise the ages of the fast render's automatic protection.
+    pub fn anchors(&self) -> bool {
+        self.anchor && self.keep_static && self.fast_render
     }
     /// The age at which a pixel is protected: `static_frames` with the automatic detection, else 2, which only the
     /// mask's 255 reaches while age 0 stays clear of the apply pass's two-pair ramp.

@@ -206,7 +206,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // both weights below are zero unless a source stood on a protected pixel or this one is within two pairs of it
     let sx = x >> pp.ss; let sy = y >> pp.ss;
     if (pp.use_static != 0u && (raw > 0.0 || oldest(sx, sy) > pp.min_age - 2.0)) {
-        let own = 0.5 * (textureLoad(tex_a, vec2<i32>(i32(x), i32(y)), 0).rgb + textureLoad(tex_b, vec2<i32>(i32(x), i32(y)), 0).rgb);
+        // mixed by the phase: what FH_Anchor holds shows the world through, which goes on from one source to the other
+        let own = mix(textureLoad(tex_a, vec2<i32>(i32(x), i32(y)), 0).rgb, textureLoad(tex_b, vec2<i32>(i32(x), i32(y)), 0).rgb, pp.t);
         c = mix(c, own, raw);
         // age 0 is a pixel that changed in this pair: no share of the mean even at the shortest ramp (frames 1)
         let ag = f32(age[sy * pp.swp + sx]);

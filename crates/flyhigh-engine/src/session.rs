@@ -127,7 +127,9 @@ pub struct SessionOptions {
     /// the picture around them moved, twice (a game's HUD, the crosshair, chat, burnt-in subtitles, a logo), are taken
     /// from the source frames instead of being warped with the motion behind them; `tolerance` is the largest
     /// per-channel change still counted as unchanged. The defaults also suit streamed (compressed) video: a looser
-    /// tolerance or fewer frames hold parts of the moving picture as overlays. Nothing is protected for the first
+    /// tolerance or fewer frames hold parts of the moving picture as overlays. With `fast_render`, FH_Anchor also holds
+    /// overlays the world shows through (a minimap, a hotbar), by the contours that stay while the world moves across
+    /// them in five pairs; the environment variable `FH_ANCHOR=0` leaves that out. Nothing is protected for the first
     /// `frames` frames after a session starts or an overlay appears, nor in the first in-between after the camera
     /// starts moving. `cell` 2 tests and keeps cells of 2 x 2 pixels instead of each pixel (the fast render only): a
     /// quarter of the GPU time; under `k` auto a Stream steps there below one pass without the residual head.
@@ -445,6 +447,7 @@ impl SessionOptions {
             cascade_iters: cascade.1,
             refine: self.refine,
             static_half: s.cell == 2,
+            anchor: crate::options::anchor_default(),
             vis4: model.blob().vis4,
         }
     }
@@ -478,6 +481,7 @@ impl SessionOptions {
             precise_iterations: self.resolved_precise_iterations(),
             refine: self.refine,
             static_half: s.cell == 2,
+            anchor: crate::options::anchor_default(),
             blend: self.blend,
             pin: self.pin,
             contrail: self.contrail,

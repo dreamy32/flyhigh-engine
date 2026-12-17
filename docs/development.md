@@ -41,8 +41,8 @@ The model directory is `FH_MODEL_DIR`, else `models/` of this repo.
 The CLI tools read all of them; library hosts set options through the APIs instead ([options.md](options.md)). A
 library host reads the `EngineOptions` ones only when it calls `EngineOptions::from_env`, but the library itself reads
 the others in any host: `FH_COOP_ANY`, the rows from `FH_STILL` down, and the variables that change an option's default
-(`FH_BLEND`, `FH_CONTRAIL`, `FH_PIN`, `FH_MOUSE_MIDDLE`, `FH_NEAR`, `FH_PRECISE`; options.md names them in the option's
-row).
+(`FH_ANCHOR`, `FH_BLEND`, `FH_CONTRAIL`, `FH_PIN`, `FH_MOUSE_MIDDLE`, `FH_NEAR`, `FH_PRECISE`; options.md names them in
+the option's row).
 
 | Variable | Effect |
 |---|---|

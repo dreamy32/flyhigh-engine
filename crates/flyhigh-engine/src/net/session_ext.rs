@@ -2,6 +2,7 @@
 
 use crate::gpu::memory::{Buffer, Charge};
 use crate::net::build::{build_network_with, CarriedPair, PlanResources};
+use crate::ops::params::{AnchorEdgesParams, AnchorRaiseParams};
 use crate::ops::step::meta;
 use crate::{
     clone_step, set_t, workgroups_2d, Binding, Blob, Gpu, NetOpts, PhaseDep, StaticParams, Step, Tensor, TuneTable,
@@ -49,6 +50,8 @@ pub struct SessionExt {
     contrail_gate: Option<Rc<std::cell::Cell<bool>>>,
     maps: Option<(wgpu::Texture, wgpu::TextureView)>,
     tile_step: std::cell::RefCell<Option<Step>>,
+    anchor_steps: std::cell::RefCell<HashMap<(usize, usize), Step>>, // the same -> anchor_edges
+    raise_steps: std::cell::RefCell<Option<(Rc<Buffer>, [Step; 2])>>, // its tiles, anchor_spread, anchor_raise
     mask_step: std::cell::RefCell<Option<Step>>,
     lock_steps: std::cell::RefCell<Option<[Step; 1]>>,
 }
@@ -196,6 +199,8 @@ impl SessionExt {
             contrail_gate: resources.contrail_gate.take(),
             maps: resources.maps.take(),
             tile_step: Default::default(),
+            anchor_steps: Default::default(),
+            raise_steps: Default::default(),
             mask_step: Default::default(),
             lock_steps: Default::default(),
         }
@@ -387,6 +392,7 @@ impl SessionExt {
         self.age_steps.borrow_mut().clear();
         self.change_steps.borrow_mut().clear();
         self.pin_steps.borrow_mut().clear();
+        self.anchor_steps.borrow_mut().clear();
         self.photo_steps.borrow_mut().clear();
     }
     fn tex_in_cached(&self, gpu: &Gpu, slot: usize, view: &wgpu::TextureView, is_b: bool) -> Step {
@@ -534,6 +540,7 @@ impl SessionExt {
             self.photo_step(gpu, a, b, &mut s);
             let keep = |i: usize| !c.skip.get(i).copied().unwrap_or(false);
             s.extend(self.plan_pair.iter().enumerate().filter(|(i, _)| keep(*i)).map(|(_, st)| clone_step(st)));
+            self.anchor_step(gpu, a, b, &mut s);
             return s;
         }
         if self.fast.is_some() {
@@ -548,6 +555,7 @@ impl SessionExt {
             self.pin_step(gpu, a, b, &mut s);
             self.photo_step(gpu, a, b, &mut s);
             s.extend(self.plan_pair.iter().map(clone_step));
+            self.anchor_step(gpu, a, b, &mut s);
             return s;
         }
         s.push(self.tex_in_cached(gpu, a.0, a.1, false));
@@ -776,6 +784,17 @@ impl SessionExt {
             [gpu.compute_step_ex("keep_static_lock", &[state], bytemuck::bytes_of(&p), &age.buf, &[own, old], lock)]
         });
         s.extend(steps.iter().map(clone_step));
+        // FH_Anchor raises ages after the pair's motion is known, and the maps of them are made then
+        if !self.env.contains_key("anchor:motion") {
+            self.age_maps(gpu, age, own, s);
+        }
+    }
+    /// What the render looks up before it reads ages: the largest one around a tile and the protected pixels' bits.
+    fn age_maps(&self, gpu: &Gpu, age: &Tensor, own: &Buffer, s: &mut Vec<Step>) {
+        let (swp, shp) = (age.w, age.h);
+        let scale = self.wp / swp;
+        let (sw, sh) = (self.w.div_ceil(scale), self.h.div_ceil(scale));
+        debug_assert!(shp >= sh);
         if let Some(tiles) = self.env.get("fast:tiles") {
             let mut c = self.tile_step.borrow_mut();
             s.push(clone_step(c.get_or_insert_with(|| {
@@ -798,6 +817,109 @@ impl SessionExt {
                 })));
             }
         }
+    }
+    /// FH_Anchor, after the pair's motion: the contours the world went across while they stayed, and the ages of what
+    /// they make up raised to the protecting one.
+    fn anchor_step(
+        &self,
+        gpu: &Gpu,
+        a: (usize, &wgpu::TextureView),
+        b: (usize, &wgpu::TextureView),
+        s: &mut Vec<Step>,
+    ) {
+        let (Some(motion), Some(age)) = (self.env.get("anchor:motion"), self.env.get("fast:age")) else { return };
+        let tile_change = self.tile_change.borrow();
+        let own = &tile_change.as_ref().expect("age_step ran before").4;
+        let count = &self.env["anchor:count"];
+        let (tw, th) = (self.w.div_ceil(8), self.h.div_ceil(8));
+        let mut raise = self.raise_steps.borrow_mut();
+        let (tiles, after) = &*raise.get_or_insert_with(|| {
+            let n = (tw * th) as usize;
+            let (tiles, dense) = (gpu.frame_state(n), gpu.frame_state(n));
+            let p = [tw, th, 0, 0];
+            let groups = workgroups_2d(tw, th, 1);
+            let spread = gpu.compute_step("anchor_spread", &[&tiles], bytemuck::cast_slice(&p), &dense, groups);
+            let scale = self.wp / age.w;
+            let p = AnchorRaiseParams {
+                w: self.w.div_ceil(scale),
+                h: self.h.div_ceil(scale),
+                wp: age.w,
+                hp: age.h,
+                tw,
+                th,
+                scale,
+                min_age: age.scale,
+            };
+            let raise = gpu.compute_step_ex(
+                "anchor_raise",
+                &[&dense],
+                bytemuck::bytes_of(&p),
+                &age.buf,
+                &[own, &self.env["fast:old"].buf],
+                // four 8 x 8 tiles a workgroup (anchor_raise.wgsl)
+                (age.w.div_ceil(32), age.h.div_ceil(8), 1),
+            );
+            (tiles, [spread, raise])
+        });
+        let mut c = self.anchor_steps.borrow_mut();
+        let edges = c.entry((a.0, b.0)).or_insert_with(|| {
+            let p = AnchorEdgesParams {
+                w: self.w,
+                h: self.h,
+                cw: self.w.div_ceil(2),
+                ch: self.h.div_ceil(2),
+                tw,
+                th,
+                mw: motion.w,
+                mh: motion.h,
+                ux: 2.0 * motion.w as f32 / self.wp as f32,
+                uy: 2.0 * motion.h as f32 / self.hp as f32,
+                _a: 0,
+                _b: 0,
+            };
+            let pb = gpu.buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("fh_anchor_params"),
+                contents: bytemuck::bytes_of(&p),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let samp = &self.fast.as_ref().expect("fast render").0;
+            let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &gpu.pipeline("anchor_edges").get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(a.1) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(b.1) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(samp) },
+                    wgpu::BindGroupEntry { binding: 3, resource: motion.buf.binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: count.buf.binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: tiles.binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: pb.binding() },
+                ],
+            });
+            Step::Compute {
+                pipe: "anchor_edges",
+                bg,
+                // 16 x 16 cells a workgroup (anchor_edges.wgsl)
+                groups: (p.cw.div_ceil(16), p.ch.div_ceil(16), 1),
+                meta: meta(
+                    vec![
+                        Binding::Texture(self.w, self.h),
+                        Binding::Texture(self.w, self.h),
+                        Binding::Sampler,
+                        Binding::Buffer(motion.buf.size()),
+                        Binding::Buffer(count.buf.size()),
+                        Binding::Buffer(tiles.size()),
+                        Binding::Params,
+                    ],
+                    bytemuck::bytes_of(&p),
+                    [&*motion.buf, &*count.buf, &**tiles, &pb],
+                    None,
+                ),
+            }
+        });
+        s.push(clone_step(edges));
+        s.extend(after.iter().map(clone_step));
+        self.age_maps(gpu, age, own, s);
     }
     pub fn mid_steps(&self, gpu: &Gpu, slot: usize, out: &wgpu::TextureView) -> Vec<Step> {
         let mut s: Vec<Step> = self.plan_mid.iter().map(clone_step).collect();

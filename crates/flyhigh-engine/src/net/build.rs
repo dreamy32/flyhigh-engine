@@ -5,6 +5,7 @@ use crate::gpu::alloc::Workspace;
 use crate::gpu::memory::Buffer;
 use crate::model::graph::count_uses;
 use crate::model::graph::count_uses_unrolled;
+use crate::ops::params::AnchorMotionParams;
 use crate::{
     mid_start, names, workgroups_2d, Blob, ConvArgs, ConvOp, ConvShape, Gpu, NetOpts, OpOutput, RenderInputs,
     RenderOpts, RenderParams, StaticParams, Step, Tensor, TuneTable, UnaryParams,
@@ -32,6 +33,8 @@ pub(crate) struct PlanResources {
     /// Static protection's counters and the protection mask, one for every pair session of a generator: the counters
     /// see each pair once, in order, whichever session runs it, as the one session of realtime does.
     pub(crate) static_state: Option<Rc<Buffer>>,
+    /// FH_Anchor's count per 2 x 2 cell, shared like `static_state`.
+    pub(crate) anchor_count: Option<Rc<Buffer>>,
     pub(crate) mask: Option<Rc<Buffer>>,
     /// The fast render's quarter-cell maps (`pack_maps.wgsl`): the texture and its array view.
     pub(crate) maps: Option<(wgpu::Texture, wgpu::TextureView)>,
@@ -1032,6 +1035,34 @@ pub(crate) fn build_network_with(
                 k.sort();
                 k
             }),
+        }
+    }
+    if fast && net.anchors() {
+        // `flow` may be gone from env by now, as for the repair above
+        let f = env.get("flow").cloned().or_else(|| {
+            env.get("flowf").map(|v| Tensor { buf: v.buf.clone(), c: 4, h: v.h, w: v.w, c0: 0, scale: 1.0 })
+        });
+        match f.filter(|f| f.c == 4) {
+            Some(f) => {
+                let motion = gpu.frame_state((2 * f.h * f.w) as usize);
+                let p = AnchorMotionParams {
+                    h: f.h,
+                    w: f.w,
+                    c0: f.c0,
+                    step: (20.0 * f.w as f32 / wp as f32).round().max(1.0) as i32,
+                    sx: f.scale * wp as f32 / iwp as f32,
+                    sy: f.scale * hp as f32 / ihp as f32,
+                    _a: 0,
+                    _b: 0,
+                };
+                let groups = workgroups_2d(f.w, f.h, 1);
+                plan.push(gpu.compute_step("anchor_motion", &[&*f.buf], bytemuck::bytes_of(&p), &motion, groups));
+                env.insert("anchor:motion".into(), Tensor { buf: motion, c: 2, h: f.h, w: f.w, c0: 0, scale: 1.0 });
+                let (ch, cw) = (hp / 2, wp / 2);
+                let count = resources.anchor_count.get_or_insert_with(|| gpu.frame_state((ch * cw) as usize)).clone();
+                env.insert("anchor:count".into(), Tensor { buf: count, c: 1, h: ch, w: cw, c0: 0, scale: 1.0 });
+            }
+            None => eprintln!("anchor: no four-plane pair motion `flow` in the graph env; left out"),
         }
     }
     // convex upsampling's weights read the hidden state, not t: made once a pair instead of in every mid plan run

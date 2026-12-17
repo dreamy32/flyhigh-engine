@@ -183,6 +183,7 @@ impl Options {
             precise_iterations: crate::options::PRECISE_ITERATIONS,
             refine: self.refine,
             static_half: false,
+            anchor: crate::options::anchor_default(),
             blend: self.blend,
             pin: self.pin,
             contrail: self.contrail,

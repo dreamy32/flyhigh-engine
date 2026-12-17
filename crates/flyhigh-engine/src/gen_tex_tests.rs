@@ -476,7 +476,7 @@ fn fast_render_matches_the_exact_render_on_a_pan() {
     let gpu = &e.gpu;
     let build = |fast: bool| {
         // the same blend in both: FH_V1 and FH_Pin are the fast render's
-        let mut o = TexOptions { blend: crate::Blend::Soft, pin: false, ..TexOptions::new(W, H) };
+        let mut o = TexOptions { blend: crate::Blend::Soft, pin: false, anchor: false, ..TexOptions::new(W, H) };
         o.fast_render = fast;
         o.linear_t = fast;
         o.iw = 128;
@@ -499,7 +499,7 @@ fn video_without_cadence_keeps_two_pairs_and_takes_the_fast_render() {
     let e = engine();
     let gpu = &e.gpu;
     let build = |fast: bool| {
-        let mut o = TexOptions::new(W, H);
+        let mut o = TexOptions { anchor: false, ..TexOptions::new(W, H) };
         o.mode = TexMode::Video;
         o.cadence = false;
         o.fast_render = fast;
@@ -529,7 +529,7 @@ fn fast_render_with_precise_motion_matches_the_exact_render() {
     let e = engine();
     let gpu = &e.gpu;
     let build = |fast: bool, precise: bool| {
-        let mut o = TexOptions { blend: crate::Blend::Soft, pin: false, ..TexOptions::new(w, h) };
+        let mut o = TexOptions { blend: crate::Blend::Soft, pin: false, anchor: false, ..TexOptions::new(w, h) };
         o.fast_render = fast;
         o.linear_t = fast;
         o.precise = precise;
@@ -716,7 +716,7 @@ fn no_frame_height_turns_the_fast_render_black() {
     let e = engine();
     let gpu = &e.gpu;
     for h in (26..=51).map(|n| n * 32) {
-        let mut o = TexOptions { blend: crate::Blend::Soft, pin: false, ..TexOptions::new(128, h) };
+        let mut o = TexOptions { blend: crate::Blend::Soft, pin: false, anchor: false, ..TexOptions::new(128, h) };
         o.fast_render = true;
         o.linear_t = true;
         o.keep_static = false;
@@ -737,4 +737,93 @@ fn no_frame_height_turns_the_fast_render_black() {
         let off = out.iter().zip(&still).map(|(p, q)| f64::from(p.abs_diff(*q))).sum::<f64>() / out.len() as f64;
         assert!(off < 8.0, "{h} lines: a still picture comes out {off:.1} levels off");
     }
+}
+
+/// `pan_picture` with a HUD over it that the world shows through: a half-dark panel with bars and a ring on it.
+fn hud_picture(w: u32, h: u32, pan: u32) -> (Vec<u8>, Vec<bool>) {
+    let mut v = pan_picture(w, h, pan);
+    let mut hud = vec![false; (w * h) as usize];
+    for y in h / 2..h / 2 + 64 {
+        for x in w / 2..w / 2 + 96 {
+            let (i, dx, dy) = ((y * w + x) as usize, x - w / 2, y - h / 2);
+            hud[i] = true;
+            let r = (dx as f32 - 70.0).hypot(dy as f32 - 32.0);
+            let lit = (dx % 12 < 4 && (10..54).contains(&dy) && dx < 44) || (14.0..18.0).contains(&r);
+            for c in 0..3 {
+                let under = v[4 * i + c] as f32;
+                v[4 * i + c] = if lit { 0.4 * under + 0.6 * 250.0 } else { 0.5 * under } as u8;
+            }
+        }
+    }
+    (v, hud)
+}
+
+/// `pan_picture` at twice its size: its fine pattern repeats every 14 px.
+fn wide_picture(w: u32, h: u32, pan: u32) -> Vec<u8> {
+    let small = pan_picture(w / 2, h / 2, pan / 2);
+    let at = |x: u32, y: u32| 4 * (y / 2 * (w / 2) + x / 2) as usize;
+    (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).flat_map(|(x, y)| small[at(x, y)..at(x, y) + 4].to_vec()).collect()
+}
+
+/// The middle of the last of 16 pairs of a pan, with and without FH_Anchor, and what a middle should show.
+fn anchored_middles(
+    e: &Engine,
+    set: TexOptions,
+    step: u32,
+    picture: impl Fn(u32) -> (Vec<u8>, Vec<bool>),
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<bool>) {
+    let gpu = &e.gpu;
+    let middle = |anchor: bool| {
+        let o = TexOptions { anchor, fast_render: true, ..set.clone() };
+        let mut g = GenTex::new(gpu, &e.blob, &e.ops, o, None).unwrap();
+        for _ in 0..3 {
+            g.add_input(gpu);
+        }
+        g.add_output(gpu);
+        for i in 0..17u32 {
+            write(gpu, &g, (i % 3) as usize, &picture(i * step).0);
+            g.push_slot(gpu, (i % 3) as usize).unwrap();
+        }
+        assert!(g.generate(gpu, 0.5, 0).unwrap());
+        pixels(gpu, &g.outs[0].0)
+    };
+    let (truth, mask) = picture(15 * step + step / 2);
+    (middle(false), middle(true), truth, mask)
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn an_overlay_the_world_shows_through_is_held() {
+    let e = engine();
+    for half in [false, true] {
+        let set = TexOptions { static_half: half, iw: 384, ih: 256, ..TexOptions::new(512, 320) };
+        let (without, with, truth, hud) = anchored_middles(&e, set, 10, |pan| hud_picture(512, 320, pan));
+        let off = |v: &[u8]| {
+            let at = hud.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i);
+            let sum: f64 = at.flat_map(|i| 4 * i..4 * i + 3).map(|k| f64::from(v[k].abs_diff(truth[k]))).sum();
+            sum / (3 * hud.iter().filter(|h| **h).count()) as f64
+        };
+        eprintln!(
+            "cells {}: the HUD is off by {:.2}, with FH_Anchor {:.2}",
+            half as u32 + 1,
+            off(&without),
+            off(&with)
+        );
+        assert!(off(&with) < 0.7 * off(&without), "held: {:.2} of {:.2}", off(&with), off(&without));
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn a_moving_world_has_nothing_to_anchor() {
+    let e = engine();
+    let set = TexOptions { iw: 384, ih: 256, ..TexOptions::new(512, 320) };
+    let (without, with, ..) = anchored_middles(&e, set, 10, |pan| (pan_picture(512, 320, pan), Vec::new()));
+    assert!(with == without, "no contour stays, so no pixel changes");
+    // moved by the pattern's own period: it stays where it is, as a fence can, and is the world all the same
+    let set = TexOptions { precise: true, iw: 704, ih: 320, ..TexOptions::new(1408, 640) };
+    let (without, with, ..) = anchored_middles(&e, set, 14, |pan| (wide_picture(1408, 640, pan), Vec::new()));
+    let off = with.iter().zip(&without).filter(|(a, b)| a != b).count() as f64 / with.len() as f64;
+    eprintln!("a pan by the pattern's period: {:.2} % of the picture held", 100.0 * off);
+    assert!(off < 0.05, "{:.2} % of the picture held", 100.0 * off);
 }

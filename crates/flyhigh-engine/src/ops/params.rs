@@ -159,6 +159,49 @@ pub struct SplitKParams {
     pub splits: u32,
     pub residual: u32,
 }
+/// anchor_motion.wgsl: the pair flow's grid, the sample distance in its cells, its unit in frame pixels.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct AnchorMotionParams {
+    pub h: u32,
+    pub w: u32,
+    pub c0: u32,
+    pub step: i32,
+    pub sx: f32,
+    pub sy: f32,
+    pub _a: u32,
+    pub _b: u32,
+}
+/// anchor_edges.wgsl: the frame, its 2 x 2 cells, its 8 x 8 tiles, the motion's grid and that grid's cells per cell.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct AnchorEdgesParams {
+    pub w: u32,
+    pub h: u32,
+    pub cw: u32,
+    pub ch: u32,
+    pub tw: u32,
+    pub th: u32,
+    pub mw: u32,
+    pub mh: u32,
+    pub ux: f32,
+    pub uy: f32,
+    pub _a: u32,
+    pub _b: u32,
+}
+/// anchor_raise.wgsl: the static plane (frame and padded), the 8 x 8 tiles, frame pixels a plane cell, protecting age.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct AnchorRaiseParams {
+    pub w: u32,
+    pub h: u32,
+    pub wp: u32,
+    pub hp: u32,
+    pub tw: u32,
+    pub th: u32,
+    pub scale: u32,
+    pub min_age: f32,
+}
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct StaticParams {

@@ -78,6 +78,8 @@ pub struct TexOptions {
     pub refine: bool,
     /// Static protection on 2 x 2 cells of the frame (`StaticProtection::cell` 2), a stage `k` auto steps down to.
     pub static_half: bool,
+    /// FH_Anchor (`NetOpts::anchor`), with static protection and the fast render
+    pub anchor: bool,
     /// `SessionOptions::blend`, realtime only; FH_V1 needs the fast render, without it the blend is soft
     pub blend: crate::Blend,
     /// `SessionOptions::pin`, realtime with the fast render only
@@ -113,6 +115,7 @@ impl TexOptions {
             precise_iterations: crate::options::PRECISE_ITERATIONS,
             refine: true,
             static_half: false,
+            anchor: crate::options::anchor_default(),
             blend: crate::options::blend_default(),
             pin: crate::options::pin_default(),
             contrail: crate::options::contrail_default(),
@@ -337,6 +340,7 @@ impl GenTex {
             cascade_iters: crate::options::cascade_for(opts.precise, opts.precise_iterations).1,
             refine: opts.refine,
             static_half: opts.static_half,
+            anchor: opts.anchor,
             vis4: blob.vis4,
         };
         let mut sess = Vec::new();

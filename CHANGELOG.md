@@ -5,6 +5,20 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-17
+
+### Added
+
+- FH_Anchor: static protection holds overlays the world shows through, such as a minimap or a hotbar of half
+  transparent slots, with the fast render. Their pixels change with the world behind them, so icons and numbers came
+  out in pieces in generated frames while the camera turned. They are now found by the contours that stay while the
+  world moves across them and kept in place as whole shapes. On by default with static protection; the environment
+  variable `FH_ANCHOR=0` leaves it out for comparisons.
+
+### Changed
+
+- What static protection holds is mixed from both source frames by the in-between's phase, not half and half.
+
 ## [0.23.1] - 2026-12-17
 
 ### Fixed
