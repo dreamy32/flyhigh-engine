@@ -405,6 +405,9 @@ impl SessionExt {
     fn tex_down_cached(&self, gpu: &Gpu, slot: usize, view: &wgpu::TextureView, is_b: bool) -> Vec<Step> {
         let mut c = self.down_steps.borrow_mut();
         let steps = c.entry((slot, is_b)).or_insert_with(|| {
+            if let Some(step) = self.pyramid_step(gpu, view, is_b) {
+                return vec![step];
+            }
             let dst = &self.env[if is_b { "fast:bi" } else { "fast:ai" }];
             #[repr(C)]
             #[derive(Clone, Copy, Pod, Zeroable)]
@@ -486,6 +489,69 @@ impl SessionExt {
         });
         steps.iter().map(clone_step).collect()
     }
+    /// The one step that fills a source's two pyramid levels from its texture (tex_pyr.wgsl), where the graph reads the
+    /// source only through them (`build_network_with` allocated the levels); None where the network-size tensor exists.
+    fn pyramid_step(&self, gpu: &Gpu, view: &wgpu::TextureView, is_b: bool) -> Option<Step> {
+        let side = if is_b { "B" } else { "A" };
+        let half = self.env.get(&format!("fast:pyr:{side}:0.5"))?;
+        let quarter = self.env.get(&format!("fast:pyr:{side}:0.25"))?;
+        #[repr(C)]
+        #[derive(Clone, Copy, Pod, Zeroable)]
+        struct PyramidParams {
+            w: u32,
+            h: u32,
+            iw: u32,
+            ih: u32,
+            ow: u32,
+            oh: u32,
+            hw: u32,
+            hh: u32,
+            qw: u32,
+            qh: u32,
+            _a: u32,
+            _b: u32,
+        }
+        let p = PyramidParams {
+            w: self.w,
+            h: self.h,
+            iw: self.wp,
+            ih: self.hp,
+            ow: self.down_mid.1,
+            oh: self.down_mid.0,
+            hw: half.w,
+            hh: half.h,
+            qw: quarter.w,
+            qh: quarter.h,
+            _a: 0,
+            _b: 0,
+        };
+        let pb = gpu.buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fh_tex_pyr_params"),
+            contents: bytemuck::bytes_of(&p),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let entries = [
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+            wgpu::BindGroupEntry { binding: 1, resource: half.buf.binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: quarter.buf.binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: pb.binding() },
+        ];
+        let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &gpu.pipeline("tex_pyr").get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let bindings = vec![
+            Binding::Texture(self.w, self.h),
+            Binding::Buffer(half.buf.size()),
+            Binding::Buffer(quarter.buf.size()),
+            Binding::Params,
+        ];
+        // a workgroup makes 4 x 4 of the quarter level (tex_pyr.wgsl)
+        let groups = (quarter.w.div_ceil(4), quarter.h.div_ceil(4), 1);
+        let bufs = vec![&*half.buf, &*quarter.buf, &pb];
+        Some(Step::Compute { pipe: "tex_pyr", bg, groups, meta: meta(bindings, bytemuck::bytes_of(&p), bufs, None) })
+    }
     /// the tex_out step into output slot `slot` (whose texture view is `view`), cached
     pub fn tex_out_cached(&self, gpu: &Gpu, slot: usize, view: &wgpu::TextureView) -> Step {
         let mut c = self.out_steps.borrow_mut();
@@ -544,7 +610,7 @@ impl SessionExt {
             return s;
         }
         if self.fast.is_some() {
-            if self.env.contains_key("fast:ai") {
+            if self.env.contains_key("fast:ai") || self.env.contains_key("fast:pyr:A:0.5") {
                 s.extend(self.tex_down_cached(gpu, a.0, a.1, false));
                 s.extend(self.tex_down_cached(gpu, b.0, b.1, true));
             } else {

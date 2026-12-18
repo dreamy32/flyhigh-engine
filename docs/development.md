@@ -68,6 +68,7 @@ the option's row).
 | `FH_NO_ARENA=1` | no buffer reuse inside a plan (memory comparison) |
 | `FH_NO_POOL=1` | a session's plan-only tensors keep their own buffers instead of sharing a few (memory comparison) |
 | `FH_NO_FUSE=1` | the fine block's input built step by step instead of by the two fused kernels (speed comparison; the same frames) |
+| `FH_NO_PYRAMID=1` | the fast render with precise motion makes the network-size picture of each source and filters it down to the pair stage's two levels in two more kernels, instead of one pass from the texture (speed comparison; the same frames) |
 | `FH_ARENA_TRACE=1` | every arena decision while a plan is built (allocation, reuse, release and why not) on stderr |
 | `FH_ALL_OUTPUTS=1` | also compute the oracle-only graph outputs |
 

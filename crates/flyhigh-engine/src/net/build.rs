@@ -201,20 +201,22 @@ fn convex_key(op: &Value) -> String {
     format!("convex:w:{}:{}", names(op, "in")[0], names(op, "w").join(","))
 }
 
+// the ops (not render_pix) that read the graph input `src`, in repeat bodies too
+fn readers<'a>(ops: &'a [Value], src: &str, out: &mut Vec<&'a Value>) {
+    for o in ops {
+        if o["op"] != "render_pix" && names(o, "in").iter().any(|n| n == src) {
+            out.push(o);
+        }
+        if let Some(b) = o["body"].as_array() {
+            readers(b, src, out);
+        }
+    }
+}
+
 // The ops with the quarter downscale of each source (`interpolate` A or B by 0.25, antialiased) turned into copies,
 // when that is the only op reading the source besides render_pix: the session then fills A and B at the quarter
 // size. A copy keeps the twin structure the frame carry looks for. None when the graph reads the sources otherwise.
 fn quarter_inputs(ops: &[Value]) -> Option<Vec<Value>> {
-    fn readers<'a>(ops: &'a [Value], src: &str, out: &mut Vec<&'a Value>) {
-        for o in ops {
-            if o["op"] != "render_pix" && names(o, "in").iter().any(|n| n == src) {
-                out.push(o);
-            }
-            if let Some(b) = o["body"].as_array() {
-                readers(b, src, out);
-            }
-        }
-    }
     let quarter = |o: &Value| {
         o["op"] == "interpolate"
             && o["scale"].as_f64() == Some(0.25)
@@ -240,6 +242,71 @@ fn quarter_inputs(ops: &[Value]) -> Option<Vec<Value>> {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Builds on this thread keep the network-size picture: tests compare the two.
+    pub(crate) static PYRAMID_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// One level of a source's pyramid that the session fills: (the source, its scale, the graph's name for the level).
+type PyramidLevel = (&'static str, f32, String);
+
+// A graph that reads each source only through one antialiased half and one antialiased quarter of it (the cascade's
+// two levels), with those interpolates turned into `pyr_in` ops. The session then fills both levels from the source
+// texture in one pass (tex_pyr.wgsl), and the network-size tensor between them is never made. A `pyr_in` keeps the
+// twin structure the frame carry looks for. None when the graph reads the sources otherwise.
+fn pyramid_inputs(ops: &[Value]) -> Option<(Vec<Value>, Vec<PyramidLevel>)> {
+    let level = |o: &Value| -> Option<f32> {
+        let plain = o["op"] == "interpolate"
+            && o["antialias"].as_bool() == Some(true)
+            && o["mode"].as_str() == Some("bilinear")
+            && o["align_corners"].as_bool() != Some(true)
+            && o.get("size").is_none()
+            && names(o, "in").len() == 1
+            && names(o, "out").len() == 1;
+        o["scale"].as_f64().filter(|s| plain && (*s == 0.5 || *s == 0.25)).map(|s| s as f32)
+    };
+    let mut levels = Vec::new();
+    for src in ["A", "B"] {
+        let mut r = Vec::new();
+        readers(ops, src, &mut r);
+        let scales: Vec<Option<f32>> = r.iter().map(|o| level(o)).collect();
+        let at_top = r.iter().all(|o| ops.iter().any(|t| std::ptr::eq(t, *o)));
+        if r.len() != 2 || !at_top || !scales.contains(&Some(0.5)) || !scales.contains(&Some(0.25)) {
+            return None;
+        }
+        levels.extend(r.iter().zip(&scales).map(|(o, s)| (src, s.unwrap_or(0.5), names(o, "out").remove(0))));
+    }
+    let rewritten = ops
+        .iter()
+        .map(|o| match (level(o), names(o, "in").first().map(String::as_str)) {
+            (Some(scale), Some("A" | "B")) => {
+                serde_json::json!({"op": "pyr_in", "in": o["in"].clone(), "out": o["out"].clone(), "scale": scale})
+            }
+            _ => o.clone(),
+        })
+        .collect();
+    Some((rewritten, levels))
+}
+
+fn pyramid_off() -> bool {
+    #[cfg(test)]
+    return PYRAMID_OFF.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
+}
+
+// Whether tex_pyr.wgsl can make the picture of a frame padded to `hp` lines at (ihp, iwp): a tile of it filters 20
+// picture rows' source rows through 34 rows of workgroup memory, and tex_down_sep.wgsl would have made the picture.
+fn pyramid_fits(hp: u32, ihp: u32, iwp: u32) -> bool {
+    let sh = hp as f64 / ihp as f64;
+    let rows = (19.0 * sh + 2.0 * sh.max(1.0)).ceil() + 4.0;
+    rows <= 34.0
+        && (8.0 * sh + 2.0 * sh.max(1.0)).ceil() + 2.0 <= 48.0
+        && ihp.is_multiple_of(4)
+        && iwp.is_multiple_of(4)
 }
 
 fn zero_residual(g: &Gpu, f: &Tensor) -> Tensor {
@@ -610,6 +677,8 @@ pub fn build(ops: &[Value], env: &mut HashMap<String, Tensor>, plan: &mut Vec<St
                 g.zeros(r.c, r.h, r.w)
             }
             "copy" => (t(env, 0), vec![]),
+            // filled by the session's front end before the pair's steps (build_network_with allocated it)
+            "pyr_in" => (env[&outs[0]].clone(), vec![]),
             "luma" => g.luma(&t(env, 0), false),
             "luma_grad" => {
                 let x = mat(t(env, 0), plan);
@@ -840,6 +909,19 @@ pub(crate) fn build_network_with(
         .then(|| quarter_inputs(ops))
         .flatten();
     let ops: &[Value] = quarter.as_deref().unwrap_or(ops);
+    // and when the pair stage reads each source as its half and its quarter, both levels in one pass; repair reads the
+    // network-size picture
+    let pyramid = (net.fast_render
+        && internal
+        && net.repair == 0
+        && quarter.is_none()
+        && !pyramid_off()
+        && std::env::var_os("FH_NO_PYRAMID").is_none()
+        && std::env::var_os("FH_TEX_DOWN_2D").is_none()
+        && pyramid_fits(hp, ihp, iwp))
+    .then(|| pyramid_inputs(ops))
+    .flatten();
+    let ops: &[Value] = pyramid.as_ref().map(|p| &p.0[..]).unwrap_or(ops);
     let arena_was = if std::env::var_os("FH_NO_ARENA").is_some() {
         gpu.arena.borrow_mut().take()
     } else {
@@ -932,7 +1014,15 @@ pub(crate) fn build_network_with(
         cx.age_tiles = Some(tiles);
     }
     // fast render: tex_down fills the inputs from the source textures, so a / b are never used
-    if fast {
+    if let (true, Some((_, levels))) = (fast, &pyramid) {
+        for (src, scale, name) in levels {
+            let (oh, ow) = ((ihp as f32 * scale).floor() as u32, (iwp as f32 * scale).floor() as u32);
+            let t = Tensor { buf: gpu.alloc((3 * oh * ow) as usize), c: 3, h: oh, w: ow, c0: 0, scale: 1.0 };
+            cx.pin(&t);
+            env.insert(format!("fast:pyr:{src}:{scale}"), t.clone());
+            env.insert(name.clone(), t);
+        }
+    } else if fast {
         let (dh, dw) = if quarter.is_some() { (ihp / 4, iwp / 4) } else { (ihp, iwp) };
         let ai = Tensor { buf: gpu.alloc((3 * dh * dw) as usize), c: 3, h: dh, w: dw, c0: 0, scale: 1.0 };
         let bi = Tensor { buf: gpu.alloc((3 * dh * dw) as usize), c: 3, h: dh, w: dw, c0: 0, scale: 1.0 };
@@ -1319,4 +1409,58 @@ pub(crate) fn build_network_with(
     resources.weights = cx.weights;
     resources.contrail_gate = cx.contrail_gate.take();
     (r, env, cx.t_deps)
+}
+
+#[cfg(test)]
+mod pyramid_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn interp(src: &str, out: &str, scale: f64) -> Value {
+        json!({"op": "interpolate", "in": [src], "out": [out], "scale": scale, "mode": "bilinear",
+               "align_corners": false, "antialias": true})
+    }
+
+    // the cascade's two levels of each frame, and an op of the pair stage on each
+    fn cascade() -> Vec<Value> {
+        vec![
+            interp("A", "A#1", 0.5),
+            interp("B", "B#1", 0.5),
+            interp("A#1", "aq#1", 0.25),
+            interp("B#1", "bq#1", 0.25),
+            interp("A", "aq", 0.25),
+            interp("B", "bq", 0.25),
+            json!({"op": "concat", "in": ["aq", "bq"], "out": ["c"], "axis": 1}),
+        ]
+    }
+
+    #[test]
+    fn the_two_levels_of_each_source_become_inputs_the_session_fills() {
+        let (ops, levels) = pyramid_inputs(&cascade()).expect("the cascade's front end is a pyramid");
+        let mut got: Vec<String> = levels.iter().map(|(s, k, n)| format!("{s} {k} {n}")).collect();
+        got.sort();
+        assert_eq!(got, ["A 0.25 aq", "A 0.5 A#1", "B 0.25 bq", "B 0.5 B#1"]);
+        let pyr: Vec<&Value> = ops.iter().filter(|o| o["op"] == "pyr_in").collect();
+        assert_eq!(pyr.len(), 4);
+        assert!(ops.iter().all(|o| o["op"] == "pyr_in" || !names(o, "in").iter().any(|n| n == "A" || n == "B")));
+        assert_eq!(ops.len(), cascade().len(), "the ops keep their places: the carry's twins are found by structure");
+    }
+
+    #[test]
+    fn a_source_read_any_other_way_keeps_the_picture() {
+        let mut ops = cascade();
+        ops.push(json!({"op": "concat", "in": ["A", "B"], "out": ["ab"], "axis": 1}));
+        assert!(pyramid_inputs(&ops).is_none(), "something else reads the network-size picture");
+        let mut third = cascade();
+        third.push(interp("A", "a8", 0.125));
+        assert!(pyramid_inputs(&third).is_none(), "a level the kernel does not make");
+        assert!(pyramid_inputs(&cascade()[2..]).is_none(), "no source read at all");
+    }
+
+    #[test]
+    fn the_kernel_serves_the_sizes_it_has_memory_for() {
+        assert!(pyramid_fits(1088, 1056, 1920), "precise motion at the frame's size");
+        assert!(pyramid_fits(1088, 800, 1408), "the 800-line stage");
+        assert!(!pyramid_fits(1088, 480, 864), "the 480-line rung: its sources go straight to the quarter instead");
+    }
 }

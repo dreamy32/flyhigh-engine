@@ -14,6 +14,12 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
   frame A's slot in every pair: nothing reads it, as the render draws from the source textures. That is a 12 MB copy
   per pair at 1920 x 1056, 0.03 ms of GPU time on an RTX 5070 Ti (0.9 ms per second of 30 fps video), with the same
   output. `flyhigh-dev texbench --carried` times the pair as the carried pair the player runs.
+- With the fast render and the precise stage, one kernel (`tex_pyr`) makes the network-size picture of each frame and
+  the half and quarter levels the pair stage reads of it, with the picture only in workgroup memory. Before, the picture
+  was written as a 12 MB tensor at 1920 x 1056 by `tex_down_sep` and read back by four antialiased `interp` steps. The
+  levels are the same bits, so the output is unchanged. On an RTX 5070 Ti, whose 48 MB L2 holds that tensor, the time
+  is the same as the three kernels it replaces; GPUs with a small cache should save the memory traffic.
+  `FH_NO_PYRAMID=1` keeps the separate kernels for comparisons.
 
 ## [0.24.0] - 2026-12-17
 

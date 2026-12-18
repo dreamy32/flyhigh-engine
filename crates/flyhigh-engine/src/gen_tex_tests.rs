@@ -636,6 +636,38 @@ fn the_fused_fine_input_gives_the_frames_of_the_steps_it_replaces() {
     }
 }
 
+// FlyHighFG2 with precise motion at a size where the pair stage's two levels of each source are one pass of the
+// texture (tex_pyr.wgsl), and the same session with the network-size picture made and filtered by two kernels
+#[test]
+#[ignore = "requires a GPU"]
+fn the_pyramid_pass_gives_the_frames_of_the_passes_it_replaces() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/flyhighfg2");
+    let e = Engine::load_with(&dir, &crate::EngineOptions::from_env()).expect("FlyHighFG2 and native GPU");
+    let gpu = &e.gpu;
+    // the frame's size padded to 32 is 576 lines over a network of 544: a ratio of 1.06, like 1080p at 1056
+    let (w, h) = (1024u32, 576u32);
+    let build = |pyramid: bool| {
+        crate::net::build::PYRAMID_OFF.with(|off| off.set(!pyramid));
+        let mut o = TexOptions::new(w, h);
+        o.fast_render = true;
+        o.linear_t = true;
+        o.precise = true;
+        (o.iw, o.ih) = (1024, 544);
+        let mut g = GenTex::new(gpu, &e.blob, &e.ops, o, None).unwrap();
+        for _ in 0..3 {
+            g.add_input(gpu);
+        }
+        g.add_output(gpu);
+        g
+    };
+    let (mut fused, mut passes) = (build(true), build(false));
+    crate::net::build::PYRAMID_OFF.with(|off| off.set(false));
+    let pyramid = |g: &GenTex| g.sess[0].env.contains_key("fast:pyr:A:0.5");
+    assert!(pyramid(&fused) && !pyramid(&passes), "the pyramid pass applies, and is off when asked");
+    let (worst, a, b) = worst_agreement(gpu, &mut fused, &mut passes, w, h);
+    assert!(a == b, "the pyramid pass changes the frames ({worst:.1} dB)");
+}
+
 #[test]
 #[ignore = "requires a GPU"]
 fn timing_a_pair_again_keeps_its_bend() {
