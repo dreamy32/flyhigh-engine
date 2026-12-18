@@ -25,6 +25,10 @@ pub struct Args {
     /// precise motion (the cascade)
     #[arg(long)]
     pub precise: bool,
+    /// time the pair stage as a running stream runs it, frame A taken over from the pair before (what Framegen's steady
+    /// state costs); the default times a first pair
+    #[arg(long)]
+    pub carried: bool,
     /// repair level (0 none, 1, 2 with the GMHS stage); default the engine's
     #[arg(long)]
     pub repair: Option<u32>,
@@ -198,7 +202,15 @@ pub fn run(cmd: Args) -> Result<()> {
     g.generate(&gpu, 0.5, 0)?;
     gpu.wait();
     let s = &g.sess[0];
-    let pair = gpu.gpu_time_ms_n(&s.pair_steps_views(&gpu, (0, &g.ins[0].1), (1, &g.ins[1].1)), 30);
+    let pair_plan = |s: &flyhigh_engine::SessionExt| {
+        let (a, b) = ((0, &g.ins[0].1), (1, &g.ins[1].1));
+        if cmd.carried && s.carries() {
+            s.pair_steps_from(&gpu, a, b, true)
+        } else {
+            s.pair_steps_views(&gpu, a, b)
+        }
+    };
+    let pair = gpu.gpu_time_ms_n(&pair_plan(s), 30);
     let mid = if s.is_fast() && o.linear_t {
         gpu.gpu_time_ms_n(
             &[s.render_tex_step(&gpu, (0, &g.ins[0].1), (1, &g.ins[1].1), (0, &g.outs[0].1), Some(0.25))],
@@ -235,7 +247,7 @@ pub fn run(cmd: Args) -> Result<()> {
             println!("    {:<14} {:>6.3} ms  {:>5.1}%", k, ms, 100.0 * ms / tot);
         }
         println!("  pair:");
-        let ps = s.pair_steps_views(&gpu, (0, &g.ins[0].1), (1, &g.ins[1].1));
+        let ps = pair_plan(s);
         let prof = gpu.profile_plan(&ps);
         let tot: f64 = prof.iter().map(|x| x.1).sum();
         for (k, ms) in prof.iter().take(24) {

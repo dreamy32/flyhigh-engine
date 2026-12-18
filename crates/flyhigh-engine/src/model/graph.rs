@@ -455,7 +455,9 @@ pub(crate) struct FrameCarry {
 
 /// Frame B of one pair is frame A of the next, so what the encoder made of it can be taken over. Twins
 /// are found by structure (the same ops and attributes down to the frame), not by name.
-pub(crate) fn frame_carry<'a>(pair: &[Value], rest: impl Iterator<Item = &'a Value>) -> FrameCarry {
+/// `input_read`: something outside the graph reads the network-size frame A (the repair stage), so its tensor is
+/// carried too; otherwise only the graph's own readers of it count, and a frame nothing reads is not copied.
+pub(crate) fn frame_carry<'a>(pair: &[Value], rest: impl Iterator<Item = &'a Value>, input_read: bool) -> FrameCarry {
     use std::collections::HashSet;
     fn all_outs(ops: &[Value], f: &mut dyn FnMut(String)) {
         for o in ops {
@@ -507,7 +509,7 @@ pub(crate) fn frame_carry<'a>(pair: &[Value], rest: impl Iterator<Item = &'a Val
         op["op"] != "repeat" && !outs.is_empty() && outs.iter().all(|o| twin(o).is_some())
     };
     let skip: HashSet<String> = pair.iter().filter(|o| own(o)).flat_map(|o| names(o, "out")).collect();
-    let mut read_elsewhere: Vec<String> = vec!["A".into()];
+    let mut read_elsewhere: Vec<String> = if input_read { vec!["A".into()] } else { Vec::new() };
     let mut note = |op: &Value, n: String| {
         if (n == "A" || skip.contains(&n)) && !own(op) && !read_elsewhere.contains(&n) {
             read_elsewhere.push(n);
@@ -532,4 +534,45 @@ pub fn mid_start(ops: &[Value]) -> usize {
                 || names(o, "in").iter().any(|n| n == "t")
         })
         .unwrap_or(ops.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn quarter(src: &str, out: &str) -> Value {
+        json!({"op": "interpolate", "in": [src], "out": [out], "scale": 0.25, "mode": "bilinear",
+               "align_corners": false, "antialias": true})
+    }
+
+    // one encoder conv on each frame, then an op that reads both
+    fn pair() -> Vec<Value> {
+        vec![
+            quarter("A", "aq"),
+            quarter("B", "bq"),
+            json!({"op": "conv", "in": ["aq"], "out": ["ea"], "w": ["w"], "stride": 1}),
+            json!({"op": "conv", "in": ["bq"], "out": ["eb"], "w": ["w"], "stride": 1}),
+            json!({"op": "concat", "in": ["ea", "eb"], "out": ["c"], "axis": 1}),
+        ]
+    }
+
+    #[test]
+    fn frame_a_is_carried_only_where_something_outside_the_graph_reads_it() {
+        let ops = pair();
+        let read = frame_carry(&ops, std::iter::empty(), true);
+        assert!(read.pairs.contains(&("A".into(), "B".into())), "repair reads the network-size A");
+        let unread = frame_carry(&ops, std::iter::empty(), false);
+        assert!(!unread.pairs.iter().any(|(a, _)| a == "A"), "nothing reads it: it is not copied");
+        assert!(unread.pairs.contains(&("ea".into(), "eb".into())), "the encoder's result is still taken over");
+        assert!(unread.skip.contains("aq") && unread.skip.contains("ea"), "and frame A's encoder is still left out");
+    }
+
+    #[test]
+    fn a_graph_op_that_reads_frame_a_keeps_it_carried() {
+        let mut ops = pair();
+        ops.push(json!({"op": "concat", "in": ["A", "B"], "out": ["ab"], "axis": 1}));
+        let c = frame_carry(&ops, std::iter::empty(), false);
+        assert!(c.pairs.contains(&("A".into(), "B".into())));
+    }
 }

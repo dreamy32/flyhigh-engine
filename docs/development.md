@@ -25,7 +25,7 @@ the options.
 | `play <input> <output> [--factor 2] [--mode realtime\|video] [--cadence] [--repair 1] [--k 1] [--internal WxH] [--fps N] [--max N] [--stats] [--skip-cuts]` | the `api::Generator` end to end through ffmpeg pipes (any ffmpeg input / output) |
 | `bench W H [--k K] [--internal WxH]` | GPU time per generated frame on procedural frames (`--k 0`, the default, sweeps 1, 2, 3) |
 | `quality <sets_dir> [--baseline file.json] [--save out.json] [--k 1] [--static] [--fast]` | quality regression on ground-truth triplets through `api::Generator`; exits 1 on a regression |
-| `texbench W H [--internal WxH] [--fast] [--linear] [--static] [--json]` | GPU time of the pair stage and of one generated frame on the texture path |
+| `texbench W H [--internal WxH] [--fast] [--linear] [--static] [--carried] [--json]` | GPU time of the pair stage and of one generated frame on the texture path |
 | `phases <video> [--factor 4] [--max 240] [--fast] [--linear]` | PSNR per generated phase against the dropped frames of a high-frame-rate video |
 | `replay <trace.json>` | a recorded host trace through the Pacer: what it would present and generate, per second |
 | `classify <video> [--from S] [--seconds S] [--cadence] [--out file]` | every pair of a video through the Stream's classifier, one JSON line per pair |

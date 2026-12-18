@@ -10,6 +10,10 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 - FlyHighFG2's global match takes about a sixth less GPU time, with the same output: each key's cell position is
   computed once per tile instead of in every comparison, and each lane overlaps the dot products of its two keys. The
   pair stage is 4 to 13% faster on an RTX 5070 Ti.
+- With the fast render and periodic repair off, the frame carry no longer copies frame B's network-size input into
+  frame A's slot in every pair: nothing reads it, as the render draws from the source textures. That is a 12 MB copy
+  per pair at 1920 x 1056, 0.03 ms of GPU time on an RTX 5070 Ti (0.9 ms per second of 30 fps video), with the same
+  output. `flyhigh-dev texbench --carried` times the pair as the carried pair the player runs.
 
 ## [0.24.0] - 2026-12-17
 
