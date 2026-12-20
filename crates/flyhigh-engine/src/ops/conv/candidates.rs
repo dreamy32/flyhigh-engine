@@ -14,9 +14,10 @@ pub const CAND_TILED8P: u8 = 9; // tiled8 with register prefetch of the next K-s
 pub const CAND_DIRECT2: u8 = 10; // direct with the K loop split between two subgroups (fdirect32k2)
 pub const CAND_WINO: u8 = 11; // Winograd F(4x4,3x3), stride 1: transforms + batched FMA GEMM, 128-tile blocks
 pub const CAND_WINO64: u8 = 12; // the same with 64-tile GEMM blocks (more workgroups for small frames)
-pub const CAND_NAMES: [&str; 13] = [
+pub const CAND_PATCH: u8 = 13; // tiled over 16x4 / 16x8 output patches: the input patch staged once, bit-equal to tiled
+pub const CAND_NAMES: [&str; 14] = [
     "direct", "tc", "tiled", "tiled8", "direct64", "tiled16", "tiledn8", "tiled88", "tiledm32", "tiled8p", "direct2",
-    "wino", "wino64",
+    "wino", "wino64", "patch",
 ];
 pub fn cand_name(c: u8) -> String {
     let ks = c >> 4;
@@ -39,7 +40,9 @@ pub fn wino_list(stride: u32) -> Vec<u8> {
 pub fn cand_list(coop: bool, cout: u32, hout: u32, wout: u32, direct_ok: bool) -> Vec<u8> {
     let try_all = std::env::var_os("FH_TRY_ALL").is_some() || std::env::var_os("FH_TRY_DIRECT64").is_some();
     let mut cands: Vec<u8> = vec![CAND_DIRECT, CAND_DIRECT2, CAND_DIRECT64, CAND_TC];
-    for k in [CAND_TILED, CAND_TILED8, CAND_TILED16, CAND_TILEDN8, CAND_TILED88, CAND_TILEDM32, CAND_TILED8P] {
+    for k in
+        [CAND_TILED, CAND_TILED8, CAND_TILED16, CAND_TILEDN8, CAND_TILED88, CAND_TILEDM32, CAND_TILED8P, CAND_PATCH]
+    {
         cands.push(k);
         let (tm, tn) = if cout <= 32 {
             (

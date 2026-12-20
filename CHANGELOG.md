@@ -3,6 +3,20 @@
 Notable changes to the engine, in the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions
 follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## [Unreleased]
+
+### Added
+
+- `patch`, an autotune candidate for the portable convs: `tiled`'s tile over a 16x4 output patch (16x8 for 32 output
+  channels or fewer) that stages the input patch with its border once per 4 input channels, so the 9 taps read it
+  from workgroup memory instead of gathering it from the tensor. Its output is bit-equal to `tiled`'s at the same
+  split-K; the autotuner takes it only where it times 5% faster than the others. On a Radeon 890M (integrated, RDNA
+  3.5, D3D12, portable f16) it takes 10 of the 23 conv shapes of FlyHighFG2's precise motion at 1920x1056, nearly all
+  at full resolution, and the GPU time for 30 -> 120 fps drops by 5 to 6% (3 to 6% at 1408x800 and 856x480, and for
+  FlyHighFG2s at 856x480). On an RTX 5070 Ti it wins only a few narrow convs (FlyHighFG2 32->1, FlyHighFG2s 24->8
+  and 32->7) and the frame times stay within 1%.
+  `FH_PATCH=1 flyhigh-dev microbench` times it against `tiled`. The fixed routing (`FH_NO_AUTOTUNE=1`) is unchanged.
+
 ## [0.25.0] - 2026-12-19
 
 ### Added

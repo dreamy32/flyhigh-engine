@@ -200,6 +200,12 @@ const KERNELS: &[&str] = &[
     "tconv16",
     "tconvn8",
     "tconvm32",
+    "tconvp",
+    "tconvps2",
+    "tconvp8",
+    "tconvp8s2",
+    "tconvp32",
+    "tconvp32s2",
     "render_static",
     "pick_rows",
     "pick_cols",
@@ -372,6 +378,24 @@ pub(crate) fn kernel_source(name: &str) -> Option<(String, &'static str)> {
             assert!(TILED.contains(anchor), "conv_tiled TX/TY line not found");
             Some((TILED.replace(anchor, &format!("const TX: u32 = {tx}u; const TY: u32 = {ty}u;")), "main"))
         }
+        // the patch kernels: 16x4 outputs x 64 ch, 8x8 x 64 ch, 16x8 x 32 ch (cout <= 32), at stride 1 or 2
+        "tconvp" | "tconvps2" | "tconvp8" | "tconvp8s2" | "tconvp32" | "tconvp32s2" => {
+            const PATCH: &str = shader!("conv_patch.wgsl");
+            let (tx, ty, pw, ph) = match name {
+                "tconvp32" | "tconvp32s2" => (32u32, 8u32, 16u32, 8u32),
+                "tconvp8" | "tconvp8s2" => (16, 16, 8, 8),
+                _ => (16, 16, 16, 4),
+            };
+            let s = if name.ends_with("s2") { 2 } else { 1 };
+            let (a1, a2) = (
+                "const TX: u32 = 16u; const TY: u32 = 16u; const PW: u32 = 16u; const PH: u32 = 4u;",
+                "const S: u32 = 1u;",
+            );
+            assert!(PATCH.contains(a1) && PATCH.contains(a2), "conv_patch TX/TY/PW/PH or S line not found");
+            let tile =
+                format!("const TX: u32 = {tx}u; const TY: u32 = {ty}u; const PW: u32 = {pw}u; const PH: u32 = {ph}u;");
+            Some((PATCH.replace(a1, &tile).replace(a2, &format!("const S: u32 = {s}u;")), "main"))
+        }
         "render_static" => Some((render_static_src(), "main")),
         "pack_maps_pick" => Some((pack_maps_pick_src(), "main")),
         "contrail_save" => plain(shader!("contrail.wgsl"), "save"),
@@ -456,5 +480,28 @@ mod tests {
         }
         assert_eq!(super::kernel_name("not a kernel"), None);
         assert_eq!(super::kernel_name("classify"), Some("classify"));
+    }
+
+    // the patch kernels parse and validate in both precisions, and stay within WebGPU's 16 KiB of workgroup memory
+    #[test]
+    fn patch_kernels_validate() {
+        use wgpu::naga;
+        for k in ["tconvp", "tconvps2", "tconvp8", "tconvp8s2", "tconvp32", "tconvp32s2"] {
+            let (src, _) = super::kernel_source(k).unwrap();
+            for src in [src.clone(), super::shader_f32(&src)] {
+                let m =
+                    naga::front::wgsl::parse_str(&src).unwrap_or_else(|e| panic!("{k}: {}", e.emit_to_string(&src)));
+                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+                    .validate(&m)
+                    .unwrap_or_else(|e| panic!("{k}: {e:?}"));
+                let shared: u32 = m
+                    .global_variables
+                    .iter()
+                    .filter(|(_, g)| g.space == naga::AddressSpace::WorkGroup)
+                    .map(|(_, g)| m.types[g.ty].inner.size(m.to_ctx()))
+                    .sum();
+                assert!(shared <= 16384, "{k}: {shared} bytes of workgroup memory");
+            }
+        }
     }
 }

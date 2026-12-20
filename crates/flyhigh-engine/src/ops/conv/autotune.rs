@@ -4,7 +4,7 @@ use crate::gpu::memory::Buffer;
 use crate::model::graph::count_uses;
 use crate::{
     build, cand_list, cand_name, wino_list, Blob, BuildCtx, ConvArgs, Gpu, OpOutput, Tensor, TiledOpts, TuneTable,
-    CAND_DIRECT, CAND_DIRECT2, CAND_DIRECT64, CAND_TC, CAND_TILED, CAND_TILED16, CAND_TILED8, CAND_TILED88,
+    CAND_DIRECT, CAND_DIRECT2, CAND_DIRECT64, CAND_PATCH, CAND_TC, CAND_TILED, CAND_TILED16, CAND_TILED8, CAND_TILED88,
     CAND_TILED8P, CAND_TILEDM32, CAND_TILEDN8, CAND_WINO, CAND_WINO64,
 };
 use serde_json::Value;
@@ -73,6 +73,7 @@ impl<'a> BuildCtx<'a> {
             CAND_TILED88 => (2, 32),
             CAND_TILEDM32 => (3, 32),
             CAND_TILED8P => (4, 32),
+            CAND_PATCH => (5, 32),
             _ => (0, 32),
         };
         let args = ConvArgs { x, weights: &bb, bias, slope, cin, cout, kp, np, cinp: 0, stride };
@@ -138,8 +139,8 @@ impl<'a> BuildCtx<'a> {
                         f64::NAN
                     };
                     line += &format!(" {} {:.3}", cand_name(cand), ms);
-                    if ms < best.0 {
-                        best = (ms, cand);
+                    if ms * margin(cand) < best.0 {
+                        best = (ms * margin(cand), cand);
                     }
                 }
                 *g.arena.borrow_mut() = arena;
@@ -162,6 +163,19 @@ impl<'a> BuildCtx<'a> {
             c
         };
         self.conv_cand(op, cand, res)
+    }
+}
+
+/// How much faster than the others the patch kernel must time to be taken: its time counts this much more against
+/// theirs, before and after it in the list. Timed alone it beats them by a few percent on shapes where it loses in the
+/// plan (FlyHighFG2s 24->24 at 240x132 against Winograd on an RTX 5070 Ti: 3% ahead alone, behind in the plan).
+const PATCH_MARGIN: f64 = 1.05;
+
+fn margin(cand: u8) -> f64 {
+    if cand & 15 == CAND_PATCH {
+        PATCH_MARGIN
+    } else {
+        1.0
     }
 }
 
@@ -255,8 +269,8 @@ pub async fn autotune(gpu: &Gpu, blob: &Blob, ops: &[Value], req: &TuneRequest) 
             };
             let (_, steps) = cx.conv_cand(&op, cand, None);
             let ms = gpu.gpu_time_ms_async(&steps, reps).await;
-            if ms < best.0 {
-                best = (ms, cand);
+            if ms * margin(cand) < best.0 {
+                best = (ms * margin(cand), cand);
             }
         }
         table.insert(key, best.1);
