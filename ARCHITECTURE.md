@@ -830,7 +830,8 @@ The fast render has neither; it has these two (realtime only, video mode keeps t
   warped sources are brought to the light of the phase before the pick; a frame of one colour (a fade from or to
   black) picks nothing.
 - **FH_Pin** (`pin`, pin_stats.wgsl): once a pair, per pixel, how much the sources differ over the 5 x 5 patch around
-  it and how textured the patch is. Where the sources agree over a textured patch and the warped frames do not, the
+  it and how textured the patch is (made by static protection's change pass, from the same reads, where that runs on
+  the frame's pixels with FH_Anchor). Where the sources agree over a textured patch and the warped frames do not, the
   pixel stands on the screen while the world behind it moves (a HUD panel too young for static protection) and keeps
   the sources' mean. Flat patches are left out: there a thin fast object crossing a still background would be erased
   by the mean.

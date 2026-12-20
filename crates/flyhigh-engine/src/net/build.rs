@@ -849,7 +849,8 @@ pub(crate) fn build_network_with(
     let (ihp, iwp) = (ih.div_ceil(32) * 32, iw.div_ceil(32) * 32);
     let internal = (iwp, ihp) != (wp, hp);
     // cascade: as many of the requested levels as the network size divides into (the coarsest level needs /16)
-    let mut levels = net.cascade.max(1);
+    // past 11 levels the coarsest one would need more than the 16384 lines of the largest texture
+    let mut levels = net.cascade.clamp(1, 11);
     while levels > 1 && (ihp % (16 << (levels - 1)) != 0 || iwp % (16 << (levels - 1)) != 0) {
         levels -= 1;
     }

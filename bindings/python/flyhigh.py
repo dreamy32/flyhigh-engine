@@ -356,6 +356,11 @@ def _bytes(data) -> tuple:
     return arr, n
 
 
+def _writable(buf) -> tuple:
+    view = memoryview(buf).cast("B")
+    return (c_uint8 * view.nbytes).from_buffer(view), view.nbytes
+
+
 _BACKENDS = {"auto": 0, "vulkan": 1, "dx12": 2, "metal": 3, "gl": 4}
 _PRECISION = {"auto": 0, "f16": 1, "f32": 2}
 _RENDER = {"model": 0, "bilinear": 1, "bicubic": 2}
@@ -593,6 +598,11 @@ class Session:
         buf = (c_uint8 * n)()
         _check(_load().fh_session_read_rgba(self._h, slot, buf, n))
         return bytes(buf)
+
+    def read_into(self, slot: int, buf) -> None:
+        """The frame into a writable buffer of at least a frame's bytes (a bytearray, a numpy array)."""
+        arr, n = _writable(buf)
+        _check(_load().fh_session_read_rgba(self._h, slot, arr, n))
 
     def pair(self, a: int, b: int) -> None:
         _check(_load().fh_session_pair(self._h, a, b))
@@ -899,6 +909,11 @@ class Stream:
         buf = (c_uint8 * n)()
         _check(_load().fh_stream_read_rgba(self._h, self._e._h, out, buf, n))
         return bytes(buf)
+
+    def read_into(self, out: int, buf) -> None:
+        """The frame into a writable buffer of at least a frame's bytes (a bytearray, a numpy array)."""
+        arr, n = _writable(buf)
+        _check(_load().fh_stream_read_rgba(self._h, self._e._h, out, arr, n))
 
     def warm_up(self) -> None:
         _check(_load().fh_stream_warm_up(self._h, self._e._h))

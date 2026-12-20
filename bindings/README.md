@@ -2,8 +2,8 @@
 
 The engine's surfaces by tier. Tier 1 is the engine itself: Rust (`flyhigh-engine`), C (`flyhigh-capi`,
 `include/flyhigh.h`) and JavaScript (`flyhigh-web`). Tier 2 lives here, thin and written against nothing but the C
-header. Both bindings wrap the engine, model, session, stream (with the camera warp), generator and pacer calls, not
-the D3D11 texture import; the C++ one also has the Vulkan interop of a Stream, the Python one no GPU interop.
+header. Both bindings wrap the engine, model, session, stream (with the camera warp), generator and pacer calls; the C++ one
+also has the D3D11 texture import and the Vulkan interop of a Stream, the Python one no GPU interop.
 
 | Binding | File | Shape |
 |---|---|---|

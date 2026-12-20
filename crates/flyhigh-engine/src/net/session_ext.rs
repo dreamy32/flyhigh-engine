@@ -42,7 +42,7 @@ pub struct SessionExt {
     fast: Option<(wgpu::Sampler, f32, f32)>, // fast render: sampler, flow scale x / y
     fast_steps: std::cell::RefCell<FastRenderCache>, // (slot A, slot B, out) -> render_tex
     age_steps: std::cell::RefCell<HashMap<(usize, usize), Step>>, // fast render + static: (slot A, slot B) -> age pass
-    change_steps: std::cell::RefCell<HashMap<(usize, usize), Step>>, // the same -> keep_static_change_tex
+    change_steps: std::cell::RefCell<HashMap<(usize, usize, bool), Step>>, // the same, with the pin -> change pass
     pin_steps: std::cell::RefCell<HashMap<(usize, usize), Step>>, // the same -> pin_stats
     photo_steps: std::cell::RefCell<HashMap<(usize, usize), Step>>, // the same -> photo_stats
     tile_change: std::cell::RefCell<Option<TileChange>>,
@@ -603,7 +603,7 @@ impl SessionExt {
             // the copies go first: they read frame B's buffers before this pair writes them
             s.extend(c.copies.iter().map(clone_step));
             s.extend(self.tex_down_cached(gpu, b.0, b.1, true));
-            self.age_step(gpu, a, b, &mut s);
+            self.age_step(gpu, a, b, true, &mut s);
             self.pin_step(gpu, a, b, &mut s);
             self.photo_step(gpu, a, b, &mut s);
             let keep = |i: usize| !c.skip.get(i).copied().unwrap_or(false);
@@ -619,7 +619,7 @@ impl SessionExt {
                 s.push(self.tex_in_cached(gpu, a.0, a.1, false));
                 s.push(self.tex_in_cached(gpu, b.0, b.1, true));
             }
-            self.age_step(gpu, a, b, &mut s);
+            self.age_step(gpu, a, b, true, &mut s);
             self.pin_step(gpu, a, b, &mut s);
             self.photo_step(gpu, a, b, &mut s);
             s.extend(self.plan_pair.iter().map(clone_step));
@@ -641,7 +641,7 @@ impl SessionExt {
         };
         let mut s = Vec::new();
         if self.fast.is_some() {
-            self.age_step(gpu, a, b, &mut s);
+            self.age_step(gpu, a, b, false, &mut s);
             return s;
         }
         let counts = |st: &&Step| {
@@ -669,8 +669,15 @@ impl SessionExt {
     pub fn carries(&self) -> bool {
         self.carry.is_some()
     }
+    /// Whether static protection's change pass makes FH_Pin's statistics: on the frame's own pixels, with FH_Anchor.
+    /// Without FH_Anchor pin_stats.wgsl as a pass of its own costs the pair less.
+    fn pin_in_change(&self) -> bool {
+        self.env.contains_key("fast:pin")
+            && self.env.contains_key("anchor:motion")
+            && self.env.get("fast:age").is_some_and(|age| age.w == self.wp)
+    }
     fn pin_step(&self, gpu: &Gpu, a: (usize, &wgpu::TextureView), b: (usize, &wgpu::TextureView), s: &mut Vec<Step>) {
-        let Some(pin) = self.env.get("fast:pin") else { return };
+        let Some(pin) = self.env.get("fast:pin").filter(|_| !self.pin_in_change()) else { return };
         // 16 x 16 pixels a workgroup (pin_stats.wgsl)
         let groups = (self.w.div_ceil(16), self.h.div_ceil(16), 1);
         s.push(self.pair_pass(gpu, "pin_stats", &self.pin_steps, a, b, &pin.buf, groups));
@@ -728,7 +735,16 @@ impl SessionExt {
         });
         clone_step(step)
     }
-    fn age_step(&self, gpu: &Gpu, a: (usize, &wgpu::TextureView), b: (usize, &wgpu::TextureView), s: &mut Vec<Step>) {
+    /// Static protection's passes over the pair; `pair`: frames will be generated from it, which read FH_Pin's
+    /// statistics.
+    fn age_step(
+        &self,
+        gpu: &Gpu,
+        a: (usize, &wgpu::TextureView),
+        b: (usize, &wgpu::TextureView),
+        pair: bool,
+        s: &mut Vec<Step>,
+    ) {
         let Some(age) = self.env.get("fast:age") else { return };
         // the plane the protection runs on: the frame's pixels, or its 2 x 2 cells where the build halved it
         let (swp, shp) = (age.w, age.h);
@@ -751,8 +767,9 @@ impl SessionExt {
             let own = gpu.frame_state((swp.div_ceil(8) * shp.div_ceil(8)) as usize);
             (pix, changed, near, step, own)
         });
+        let pinned = pair && self.pin_in_change();
         let mut cs = self.change_steps.borrow_mut();
-        let change = cs.entry((a.0, b.0)).or_insert_with(|| {
+        let change = cs.entry((a.0, b.0, pinned)).or_insert_with(|| {
             // FH_Anchor's hold takes its cells' luma from here, where every pixel is read anyway
             let luma = self.env.get("anchor:luma");
             let p = ChangeParams {
@@ -769,38 +786,44 @@ impl SessionExt {
                 contents: bytemuck::bytes_of(&p),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+            let pipe = if pinned { "keep_static_change_pin" } else { "keep_static_change_tex" };
+            let mut entries = vec![
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(a.1) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(b.1) },
+                wgpu::BindGroupEntry { binding: 2, resource: changed.binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: pb.binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: pix.binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: luma.binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(samp) },
+            ];
+            let mut bindings = vec![
+                Binding::Texture(self.w, self.h),
+                Binding::Texture(self.w, self.h),
+                Binding::Buffer(changed.size()),
+                Binding::Params,
+                Binding::Buffer(pix.size()),
+                Binding::Buffer(luma.size()),
+                Binding::Sampler,
+            ];
+            let mut buffers = vec![&**changed, &pb, &**pix, luma];
+            if pinned {
+                let pin = &self.env["fast:pin"].buf;
+                entries.push(wgpu::BindGroupEntry { binding: 7, resource: pin.binding() });
+                bindings.push(Binding::Buffer(pin.size()));
+                buffers.push(pin);
+            }
+            let groups = if pinned {
+                // four 8 x 8 tiles a workgroup (keep_static_change_tex.wgsl)
+                (sw.div_ceil(16), sh.div_ceil(16), 1)
+            } else {
+                workgroups_2d(sw, sh, 1)
+            };
             let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
-                layout: &gpu.pipeline("keep_static_change_tex").get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(a.1) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(b.1) },
-                    wgpu::BindGroupEntry { binding: 2, resource: changed.binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: pb.binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: pix.binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: luma.binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(samp) },
-                ],
+                layout: &gpu.pipeline(pipe).get_bind_group_layout(0),
+                entries: &entries,
             });
-            Step::Compute {
-                pipe: "keep_static_change_tex",
-                bg,
-                groups: workgroups_2d(sw, sh, 1),
-                meta: meta(
-                    vec![
-                        Binding::Texture(self.w, self.h),
-                        Binding::Texture(self.w, self.h),
-                        Binding::Buffer(changed.size()),
-                        Binding::Params,
-                        Binding::Buffer(pix.size()),
-                        Binding::Buffer(luma.size()),
-                        Binding::Sampler,
-                    ],
-                    bytemuck::bytes_of(&p),
-                    [&**changed, &pb, &**pix, luma],
-                    None,
-                ),
-            }
+            Step::Compute { pipe, bg, groups, meta: meta(bindings, bytemuck::bytes_of(&p), buffers, None) }
         });
         s.push(clone_step(change));
         s.push(clone_step(near_step));

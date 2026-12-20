@@ -138,8 +138,8 @@ def validate(out):
             print(f"  {label(r)}: no GPU times on this device")
 
 
-def compare(out, base):
-    bad = []
+def compare(out, base, quick):
+    bad, compared = [], 0
     rows = {key_of(r): r for r in base.get("texbench", [])}
     print(f"  against {base['commit']} ({base['date']}): time within {TOL_TIME:.0%}, quality within {TOL_QUALITY_DB} dB")
     for r in out["texbench"]:
@@ -147,11 +147,14 @@ def compare(out, base):
         if b is None or not timed(r) or not timed(b):
             print(f"  {label(r)}: new, no baseline row")
             continue
+        compared += 1
         d_pair, d_mid = r["pair_ms"] / b["pair_ms"] - 1, r["mid_ms"] / b["mid_ms"] - 1
         verdict = "REGRESSION" if max(d_pair, d_mid) > TOL_TIME else "ok"
         print(f"  {label(r)}: pair {r['pair_ms']:.3f} ms ({d_pair:+.1%}), mid {r['mid_ms']:.3f} ms ({d_mid:+.1%}) {verdict}")
         if verdict != "ok":
             bad.append(f"{label(r)}: pair {d_pair:+.1%}, mid {d_mid:+.1%}")
+    if not compared and not quick:
+        bad.append("no timed texbench row matches one of the baseline's: record the baseline again")
     for name, cur in out.get("quality_db", {}).items():
         for s, v in cur.items():
             b = base.get("quality_db", {}).get(name, {}).get(s)
@@ -183,7 +186,7 @@ def main():
     if not dest.exists():
         print(f"no baseline for this GPU ({dest.relative_to(ROOT)}): structure checked only")
         return
-    bad = compare(out, json.load(open(dest)))
+    bad = compare(out, json.load(open(dest)), a.quick)
     if bad:
         sys.exit("regression:\n  " + "\n  ".join(bad))
     print("no regression")

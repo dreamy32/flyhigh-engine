@@ -168,6 +168,7 @@ const KERNELS: &[&str] = &[
     "keep_static_lock",
     "keep_static_change",
     "keep_static_change_tex",
+    "keep_static_change_pin",
     "keep_static_near",
     "tex_in",
     "tex_out",
@@ -299,6 +300,7 @@ pub(crate) fn kernel_source(name: &str) -> Option<(String, &'static str)> {
         "keep_static_lock" => plain(shader!("keep_static_lock.wgsl"), "main"),
         "keep_static_change" => plain(shader!("keep_static_change.wgsl"), "main"),
         "keep_static_change_tex" => plain(shader!("keep_static_change_tex.wgsl"), "main"),
+        "keep_static_change_pin" => plain(shader!("keep_static_change_tex.wgsl"), "pinned"),
         "keep_static_near" => plain(shader!("keep_static_near.wgsl"), "main"),
         "tex_in" => plain(shader!("tex_in.wgsl"), "main"),
         "tex_out" => plain(shader!("tex_out.wgsl"), "main"),
@@ -456,5 +458,38 @@ mod tests {
         }
         assert_eq!(super::kernel_name("not a kernel"), None);
         assert_eq!(super::kernel_name("classify"), Some("classify"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_kernel_validates_in_the_precisions_it_runs_in() {
+        use wgpu::naga::front::wgsl::{Frontend, Options};
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+        let kernels = super::KERNELS.iter().chain(crate::gmhs::PIPES.iter().map(|(k, _, _)| k));
+        let mut failed = Vec::new();
+        for name in kernels.chain(crate::hdr::KERNELS) {
+            let (src, ep) = super::kernel_source(name).unwrap();
+            // tensor cores need the f16 path (`caps_of`)
+            let coop = src.contains("enable wgpu_cooperative_matrix;");
+            for f32 in [false, true].into_iter().filter(|&f32| !(f32 && coop)) {
+                let src = if f32 { super::shader_f32(&src) } else { src.clone() };
+                let mut caps = Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+                caps.set(Capabilities::SHADER_FLOAT16, !f32);
+                caps.set(Capabilities::COOPERATIVE_MATRIX, coop);
+                let mut options = Options::new();
+                options.capabilities = caps;
+                let module = Frontend::new_with_options(options).parse(&src).map_err(|e| e.emit_to_string(&src));
+                let checked = module.and_then(|m| {
+                    Validator::new(ValidationFlags::all(), caps).validate(&m).map_err(|e| e.emit_to_string(&src))?;
+                    Ok(m.entry_points.iter().any(|e| e.name == ep))
+                });
+                match checked {
+                    Ok(true) => {}
+                    Ok(false) => failed.push(format!("{name} (f32 {f32}): no entry point {ep}")),
+                    Err(e) => failed.push(format!("{name} (f32 {f32}): {e}")),
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 }

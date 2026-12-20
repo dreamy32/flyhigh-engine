@@ -153,7 +153,8 @@ public:
         return detail::options<FhSessionOptions>(fh_session_options_init, "fh_session_options_init", width, height);
     }
     Session(const Engine& e, const Model& m, const FhSessionOptions& o)
-        : h_(fh_session_create(e.get(), m.get(), &o)), w_(o.width), hgt_(o.height), px_(o.frame_format == 1 ? 8 : 4) {
+        : e_(e.get()), h_(fh_session_create(e.get(), m.get(), &o)), w_(o.width), hgt_(o.height),
+          px_(o.frame_format == 1 ? 8 : 4) {
         if (!h_) throw detail::last("fh_session_create");
     }
     FhSession* get() const { return h_.get(); }
@@ -166,11 +167,26 @@ public:
     /// The protection mask (protection_mask): width * height bytes, 0 interpolates; from the next pair.
     void writeMask(const uint8_t* mask, size_t len) { detail::check(fh_session_write_mask(h_.get(), mask, len), "fh_session_write_mask"); }
     void writeMask(const std::vector<uint8_t>& mask) { writeMask(mask.data(), mask.size()); }
+    /// A D3D11 texture shared through an NT handle as an input slot, no copy (fh_session_import_d3d11, Windows).
+    uint32_t importD3D11(intptr_t handle, uint32_t width, uint32_t height) {
+        return static_cast<uint32_t>(
+            detail::check(fh_session_import_d3d11(h_.get(), e_, handle, width, height), "fh_session_import_d3d11"));
+    }
+    /// A shared D3D11 texture as an output slot (fh_session_import_output_d3d11, Windows); D3D11 reads it after a fence
+    /// signal (`VkSemaphore::d3d11Fence`).
+    uint32_t importOutputD3D11(intptr_t handle, uint32_t width, uint32_t height) {
+        return static_cast<uint32_t>(detail::check(
+            fh_session_import_output_d3d11(h_.get(), e_, handle, width, height), "fh_session_import_output_d3d11"));
+    }
     /// RGBA8 bytes, or the texels of HDR frames (`frame_format`).
     std::vector<uint8_t> read(uint32_t slot) const {
         std::vector<uint8_t> v(static_cast<size_t>(w_) * hgt_ * px_);
-        detail::check(fh_session_read_rgba(h_.get(), slot, v.data(), v.size()), "fh_session_read_rgba");
+        read(slot, v.data(), v.size());
         return v;
+    }
+    /// The frame into the host's own buffer of `cap` bytes, at least a frame's.
+    void read(uint32_t slot, uint8_t* buf, size_t cap) const {
+        detail::check(fh_session_read_rgba(h_.get(), slot, buf, cap), "fh_session_read_rgba");
     }
     void pair(uint32_t a, uint32_t b) { detail::check(fh_session_pair(h_.get(), a, b), "fh_session_pair"); }
     void mid(float t, uint32_t out) { detail::check(fh_session_mid(h_.get(), t, out), "fh_session_mid"); }
@@ -192,6 +208,7 @@ public:
     }
 
 private:
+    const FhEngine* e_;
     Handle<FhSession, fh_session_destroy> h_;
     uint32_t w_, hgt_, px_;
 };
@@ -210,6 +227,18 @@ public:
     FhStream* get() const { return h_.get(); }
     uint32_t addInput() { return static_cast<uint32_t>(detail::check(fh_stream_add_input(h_.get(), e_), "fh_stream_add_input")); }
     uint32_t addOutput() { return static_cast<uint32_t>(detail::check(fh_stream_add_output(h_.get(), e_), "fh_stream_add_output")); }
+    /// A D3D11 texture shared through an NT handle as an input slot of the ring, no copy (fh_stream_import_d3d11,
+    /// Windows); `removeInput` releases it.
+    uint32_t importD3D11(intptr_t handle, uint32_t width, uint32_t height) {
+        return static_cast<uint32_t>(
+            detail::check(fh_stream_import_d3d11(h_.get(), e_, handle, width, height), "fh_stream_import_d3d11"));
+    }
+    /// A shared D3D11 texture as an output slot (fh_stream_import_output_d3d11, Windows); D3D11 reads it after a fence
+    /// signal (`VkSemaphore::d3d11Fence`).
+    uint32_t importOutputD3D11(intptr_t handle, uint32_t width, uint32_t height) {
+        return static_cast<uint32_t>(detail::check(
+            fh_stream_import_output_d3d11(h_.get(), e_, handle, width, height), "fh_stream_import_output_d3d11"));
+    }
     /// Releases a slot (an input not among the last frames pushed); the next slot added takes its index.
     void removeInput(uint32_t slot) { detail::check(fh_stream_remove_input(h_.get(), e_, slot), "fh_stream_remove_input"); }
     void removeOutput(uint32_t out) { detail::check(fh_stream_remove_output(h_.get(), e_, out), "fh_stream_remove_output"); }
@@ -256,8 +285,12 @@ public:
     bool generate(float t, uint32_t out) { return detail::check(fh_stream_generate(h_.get(), e_, t, out), "fh_stream_generate") == 1; }
     std::vector<uint8_t> read(uint32_t out) const {
         std::vector<uint8_t> v(static_cast<size_t>(w_) * hgt_ * px_);
-        detail::check(fh_stream_read_rgba(h_.get(), e_, out, v.data(), v.size()), "fh_stream_read_rgba");
+        read(out, v.data(), v.size());
         return v;
+    }
+    /// The frame into the host's own buffer of `cap` bytes, at least a frame's.
+    void read(uint32_t out, uint8_t* buf, size_t cap) const {
+        detail::check(fh_stream_read_rgba(h_.get(), e_, out, buf, cap), "fh_stream_read_rgba");
     }
     void warmUp() { detail::check(fh_stream_warm_up(h_.get(), e_), "fh_stream_warm_up"); }
     void reset() { detail::check(fh_stream_reset(h_.get()), "fh_stream_reset"); }

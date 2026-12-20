@@ -57,19 +57,29 @@ the others in any host: `FH_COOP_ANY`, the rows from `FH_STILL` down, and the va
 | `FH_NO_COOP=1` | `EngineOptions::tensor_cores = false` (the browser's kernels on native) |
 | `FH_COOP_ANY=1` | the cooperative-matrix kernels on a GPU of any vendor whose driver exposes 16 x 16 tiles, not only NVIDIA, where they are known to run. To try them on such a GPU: a driver may lose the device in them |
 | `FH_NO_AUTOTUNE=1` | `EngineOptions::autotune = false` |
+| `FH_MEM_PERF=1` | `EngineOptions::compact_memory = false` |
 | `FH_GMHS=0\|1\|2` | repair level of `frames` / `bench` sessions (default 0) |
 | `FH_CUBIC=0\|1` | render sampler of CLI sessions (default: the manifest's) |
+| `FH_PROFILE=1` | GPU time of every step: `texbench` prints the costliest ones, `bench` with `FH_SPLIT` both plans' |
+| `FH_SPLIT=1` | `bench` also builds the pair and mid plans apart and prints the motion / synthesis split |
+| `FH_MEM=1` | `texbench` prints the allocator's report and the live tensor buffers |
+| `FH_PLAN_DUMP=<file>` | `texbench` writes its pair and mid plans to the file |
+| `FH_WIDTHS=1` | `microbench` runs its sweep of widths instead of the kernels |
+| `FH_Q_INTERNAL=WxH`, `FH_Q_SCALE=<f>`, `FH_Q_BILINEAR=1`, `FH_Q_NOREFINE=1` | `quality` at that internal size, at the frame scaled by `f`, with bilinear sampling, without the residual head (`--internal` and `--bilinear` set the first and the third) |
 | `FH_STILL=0` | the exact render (Session, Stream realtime) with static protection, without its still test, for comparisons |
 | `FH_ANCHOR_HOLD=0\|1` | FH_Anchor without (0) or with (1) its hold cell by cell (`anchor_hold.wgsl`) whatever the options say, for comparisons; unset, only a Stream's stage search runs it unasked |
+| `FH_CASCADE=<levels>`, `FH_CASCADE_K=<n,n,n>` | pyramid levels of the pair stage and fine iterations at each level above the coarsest, coarse to fine, whatever precise motion says, for comparisons; with `FH_CASCADE` set to anything but a number the pair stage runs on one level |
 | `FH_TUNE_VERBOSE=1` | print every autotune decision |
-| `FH_TRY_ALL=1` | also time the kernels that never won on the RTX 5090 (direct64, tiledm32, and tiled8p on GPUs with tensor cores) |
+| `FH_TRY_ALL=1` (or `FH_TRY_DIRECT64=1`) | also time the kernels that never won on the RTX 5090 (direct64, tiledm32, and tiled8p on GPUs with tensor cores) |
 | `FH_NO_WINO=1` | leave the Winograd candidates out of the autotune |
 | `FH_NO_DIRECT=1`, `FH_DIRECT16=1`, `FH_NAIVE=1`, `FH_KSPLIT=<n>` | force kernel choices (A/B experiments) |
 | `FH_NO_ZSKIP=1`, `FH_NO_CARRY=1` | tiled convs run every K tile, also over constant-zero input channels; frame B's encoder features are never taken over as frame A (A/B of the two) |
 | `FH_NO_ARENA=1` | no buffer reuse inside a plan (memory comparison) |
 | `FH_NO_POOL=1` | a session's plan-only tensors keep their own buffers instead of sharing a few (memory comparison) |
 | `FH_NO_FUSE=1` | the fine block's input built step by step instead of by the two fused kernels (speed comparison; the same frames) |
+| `FH_TEX_DOWN_TWO=1`, `FH_TEX_DOWN_2D=1` | the fast render's sources downscaled in two antialiased steps instead of the one quarter filter; by the 2D kernel instead of the separable one (comparisons) |
 | `FH_ARENA_TRACE=1` | every arena decision while a plan is built (allocation, reuse, release and why not) on stderr |
+| `FH_PIPE_TIMES=1` | every kernel's compile time on stderr (native) |
 | `FH_ALL_OUTPUTS=1` | also compute the oracle-only graph outputs |
 
 ## Parity fixtures
@@ -112,9 +122,10 @@ path), FlyHighFG2 (the realtime defaults at 720p, and at 1080p with precise moti
 defaults at 1080p, the exact render at 720p) with autotune off and compares `plan_dump` (pipeline, workgroups, what
 every binding is, the parameter words of each step) with `tests/golden/<config>.<class>.txt`; the class is the kernel
 set: `tc-f16`, `portable-f16`, `portable-f32`. Any accidental change to a plan's structure (a dropped step, another kernel, a new buffer size) fails the test on any
-GPU, lavapipe included. After a deliberate change regenerate with
-`FH_UPDATE_GOLDENS=1 cargo test --release --test golden_plans -- --ignored`. A missing golden for a class is skipped,
-except `portable-f32`, which every device can build.
+GPU, lavapipe included; the test clears the developer variables above first. After a deliberate change regenerate
+with `FH_UPDATE_GOLDENS=1 cargo test --release --test golden_plans -- --ignored` on a GPU with tensor cores: an update
+that cannot build every class fails rather than leave those goldens as they were. A missing golden for a class is
+skipped, except `portable-f32`, which every device can build.
 
 ## Conventions worth knowing
 

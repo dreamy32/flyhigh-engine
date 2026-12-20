@@ -200,6 +200,12 @@ fn check(name: &str, class: &str, actual: &str) {
 #[test]
 #[ignore]
 fn plans_match_their_goldens() {
+    // developer switches in the caller's environment change the plans (FH_KSPLIT, FH_NO_POOL, FH_CASCADE, ...)
+    for (k, _) in std::env::vars_os().collect::<Vec<_>>() {
+        if k.to_str().is_some_and(|k| k.starts_with("FH_") && k != "FH_UPDATE_GOLDENS") {
+            std::env::remove_var(k);
+        }
+    }
     let mut seen = Vec::new();
     // a device without shader-f16 or tensor cores yields fewer classes (duplicates are skipped)
     for (tensor_cores, precision) in [(false, Precision::F32), (false, Precision::F16), (true, Precision::Auto)] {
@@ -233,4 +239,8 @@ fn plans_match_their_goldens() {
         seen.push(class);
     }
     assert!(!seen.is_empty(), "no device class could be built");
+    if std::env::var_os("FH_UPDATE_GOLDENS").is_some() {
+        let left: Vec<_> = ["tc-f16", "portable-f16"].into_iter().filter(|c| !seen.iter().any(|s| s == c)).collect();
+        assert!(left.is_empty(), "this device builds no {left:?} plans: their goldens are as they were");
+    }
 }
