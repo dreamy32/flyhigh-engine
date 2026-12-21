@@ -109,6 +109,9 @@ def main():
             s.pair(a, b)
             s.mid(0.5, out)
             check_inbetween(s.read(out), "session")
+            own = bytearray(W * H * 4)
+            s.read_into(out, own)
+            assert bytes(own) == s.read(out), "read_into gives the frame read() gives"
             r = s.report()
             assert (r["width"], r["height"], r["inputs"], r["outputs"]) == (W, H, 2, 1), r
             print("session timed: pair", s.pair_timed(a, b), "ms, mid", s.mid_timed(0.5, out), "ms")
@@ -151,6 +154,9 @@ def main():
             assert p.ready and p.base_slot == s0 and p.end_pts == 41.7, p
             assert not st.generate(0.0, 0), "the source frame is enough at t 0"
             assert st.generate(0.5, 0)
+            own = bytearray(W * H * 4)
+            st.read_into(0, own)
+            assert bytes(own) == st.read(0), "read_into gives the frame read() gives"
             assert not st.warp(0, 0, 42.0, output=True), "no camera warp before any mouse input"
             st.mouse(42.0, 5.0, 0.0)
             st.set_mouse_captured(True)

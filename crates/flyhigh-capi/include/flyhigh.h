@@ -453,7 +453,7 @@ int            fh_session_copy_out(const FhSession* session, const FhEngine* eng
 /* ABI 1.15: what a host of a capture, a player or a game stream asks around its frames (docs/integration.md, "The GPU
  * and what it costs"). */
 
-/* the engine's release version ("0.25.0"), static */
+/* the engine's release version ("0.25.1"), static */
 const char*  fh_version(void);
 /* the kind of the last failed call on this thread, 0 before the first failure */
 #define FH_ERROR_FAILED            1

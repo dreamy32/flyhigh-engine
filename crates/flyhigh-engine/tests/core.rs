@@ -1,5 +1,6 @@
 use flyhigh_engine::{
     Engine, EngineOptions, Internal, KernelClass, Model, PreciseMotion, Session, SessionOptions, StaticProtection,
+    TuneTable, CAND_TC,
 };
 use std::path::PathBuf;
 
@@ -23,6 +24,9 @@ fn session_options_validate() {
     assert!(precise_fast.precise(), "the fast render takes precise motion as well");
     assert_eq!(precise_fast.internal_size(), (1408, 800));
     assert!(!SessionOptions { precise_motion: PreciseMotion::On, ..SessionOptions::new(960, 540) }.precise());
+    let wide = SessionOptions::new(u32::MAX, 100);
+    assert_eq!(wide.internal_size(), (u32::MAX, 100), "a size past every limit is the device's to refuse");
+    assert_eq!(SessionOptions { precise_motion: PreciseMotion::Off, ..wide }.internal_size(), (u32::MAX, 100));
     let small = SessionOptions::new(32, 32);
     assert_eq!(small.validate().unwrap_err().field, "width");
     let k = SessionOptions { k: 4, ..SessionOptions::new(W, H) };
@@ -57,8 +61,8 @@ fn model_loads_and_describes_itself() {
     assert!(bad.is_err(), "an empty graph is refused");
 }
 
-fn engine() -> Option<Engine> {
-    match Engine::new(&EngineOptions::default()) {
+fn engine(o: &EngineOptions) -> Option<Engine> {
+    match Engine::new(o) {
         Ok(e) => Some(e),
         Err(e) if format!("{e:#}").contains("adapter") || format!("{e:#}").contains("device") => {
             eprintln!("skipped: {e:#}");
@@ -105,7 +109,7 @@ fn check_inbetween(e: &Engine, s: &mut Session) {
 #[test]
 #[ignore]
 fn engine_model_session_generate_an_inbetween() {
-    let Some(e) = engine() else { return };
+    let Some(e) = engine(&EngineOptions::default()) else { return };
     let m = Model::from_dir(&model_dir()).unwrap();
     let info = e.info();
     eprintln!("{info:?}");
@@ -139,7 +143,7 @@ fn frame_with_bar(dx: f32, bar: u32) -> Vec<u8> {
 #[test]
 #[ignore]
 fn the_protection_mask_takes_pixels_from_the_sources() {
-    let Some(e) = engine() else { return };
+    let Some(e) = engine(&EngineOptions::default()) else { return };
     let m = Model::from_dir(&model_dir()).unwrap();
     // the bar moves with the pattern: interpolation puts one bar at 104, the sources' mean two half bars at 100 and 108
     let (img_a, img_b) = (frame_with_bar(0.0, 100), frame_with_bar(8.0, 108));
@@ -220,10 +224,55 @@ fn a_host_device_drives_the_engine() {
     assert_eq!(s.pair_timed(0, 1).unwrap(), None, "no timestamp queries on this device");
 }
 
+// a table recorded with the tensor cores on, or a damaged cache file
+#[test]
+#[ignore]
+fn a_tune_table_naming_a_kernel_this_device_lacks_is_not_used() {
+    let Some(e) = engine(&EngineOptions { tensor_cores: false, autotune: false, ..EngineOptions::default() }) else {
+        return;
+    };
+    let m = Model::from_dir(&model_dir()).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(model_dir().join("flyhighfg.json")).unwrap()).unwrap();
+    let mut tc = TuneTable::new();
+    for t in manifest["tensors"].as_object().unwrap().values() {
+        let shape: Vec<u64> = t["shape"].as_array().unwrap().iter().filter_map(|d| d.as_u64()).collect();
+        if let [cout, cin, 3, 3] = shape[..] {
+            for (level, stride) in (0..6).flat_map(|l| [(l, 1), (l, 2)]) {
+                tc.insert((cin as u32, cout as u32, H >> level, W >> level, stride), CAND_TC);
+            }
+        }
+    }
+    let render = |tune: Option<TuneTable>| {
+        let mut s = Session::new(&e, &m, &SessionOptions { tune, ..SessionOptions::new(W, H) }).unwrap();
+        let (a, b, out) = (s.add_input(), s.add_input(), s.add_output());
+        s.write_rgba(a, &frame(0.0)).unwrap();
+        s.write_rgba(b, &frame(6.0)).unwrap();
+        s.pair(a, b).unwrap();
+        s.mid(0.5, out).unwrap();
+        s.read_rgba(out).unwrap().block(e.gpu()).unwrap()
+    };
+    assert!(render(Some(tc)) == render(None), "the frame of the fixed routing");
+}
+
+#[test]
+#[ignore]
+fn a_run_without_autotune_writes_no_kernel_choices_to_the_tune_cache() {
+    let dir = std::env::temp_dir().join(format!("fh-tune-cache-{}", std::process::id()));
+    let opts = EngineOptions { autotune: false, tune_cache: Some(dir.clone()), ..EngineOptions::default() };
+    let Some(e) = engine(&opts) else { return };
+    let m = Model::from_dir(&model_dir()).unwrap();
+    Session::new(&e, &m, &SessionOptions::new(W, H)).unwrap();
+    let files: Vec<String> =
+        std::fs::read_dir(&dir).into_iter().flatten().filter_map(|f| f.ok()?.file_name().into_string().ok()).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!files.iter().any(|f| f.starts_with("tune-")), "{files:?}");
+}
+
 #[test]
 #[ignore]
 fn a_timed_pair_is_the_pair_the_next_frame_comes_from() {
-    let Some(e) = engine() else { return };
+    let Some(e) = engine(&EngineOptions::default()) else { return };
     let m = Model::from_dir(&model_dir()).unwrap();
     let mut s = Session::new(&e, &m, &SessionOptions::new(W, H)).unwrap();
     let (a, b, out) = (s.add_input(), s.add_input(), s.add_output());
@@ -235,7 +284,7 @@ fn a_timed_pair_is_the_pair_the_next_frame_comes_from() {
 #[test]
 #[ignore]
 fn fast_render_with_linear_t_on_own_slots() {
-    let Some(e) = engine() else { return };
+    let Some(e) = engine(&EngineOptions::default()) else { return };
     let m = Model::from_dir(&model_dir()).unwrap();
     let opts = SessionOptions { fast_render: true, linear_t: true, ..SessionOptions::new(1280, 720) };
     let mut s = Session::new(&e, &m, &opts).unwrap();
@@ -277,7 +326,7 @@ fn fast_render_with_linear_t_on_own_slots() {
 #[test]
 #[ignore]
 fn nearest_source_keeps_what_static_protection_holds() {
-    let Some(e) = engine() else { return };
+    let Some(e) = engine(&EngineOptions::default()) else { return };
     let m = Model::from_dir(&model_dir()).unwrap();
     let (w, h) = (640u32, 360u32);
     let hud = |x: u32, y: u32| (40..280).contains(&x) && (40..110).contains(&y);
@@ -347,7 +396,7 @@ fn nearest_source_keeps_what_static_protection_holds() {
 #[test]
 #[ignore]
 fn a_session_without_refine_renders_at_the_frame_size() {
-    let Some(e) = engine() else { return };
+    let Some(e) = engine(&EngineOptions::default()) else { return };
     let m = Model::from_dir(&model_dir()).unwrap();
     let mut s = Session::new(&e, &m, &SessionOptions { refine: false, ..SessionOptions::new(W, H) }).unwrap();
     check_inbetween(&e, &mut s);
@@ -357,7 +406,7 @@ fn a_session_without_refine_renders_at_the_frame_size() {
 #[test]
 #[ignore]
 fn precise_motion_on_4_3_21_9_and_720p_frames_lies_on_the_middle() {
-    let Some(e) = engine() else { return };
+    let Some(e) = engine(&EngineOptions::default()) else { return };
     let m = Model::from_dir(&model_dir()).unwrap();
     let frame = |w: u32, h: u32, dx: f32| -> Vec<u8> {
         let mut v = vec![255u8; (w * h * 4) as usize];

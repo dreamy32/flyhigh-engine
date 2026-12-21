@@ -305,8 +305,8 @@ const SMALL_STAGE_LINES: [u32; 2] = [352, 264];
 /// `default_internal`).
 fn lines_internal(w: u32, h: u32, lines: u32) -> (u32, u32) {
     let s = (lines as f64 / w.min(h) as f64).min(1.0);
-    let rw = ((w as f64 * s / 8.0).round() as u32 * 8).max(64);
-    let rh = ((h as f64 * s / 8.0).round() as u32 * 8).max(64);
+    let rw = (((w as f64 * s / 8.0).round() * 8.0) as u32).max(64);
+    let rh = (((h as f64 * s / 8.0).round() * 8.0) as u32).max(64);
     (rw.min(w), rh.min(h))
 }
 

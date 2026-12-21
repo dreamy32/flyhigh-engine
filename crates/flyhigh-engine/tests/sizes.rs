@@ -295,6 +295,23 @@ fn contrail_reads_motion_in_lines_of_the_picture_not_of_its_padding() {
 
 #[test]
 #[ignore]
+fn a_cascade_past_the_network_size_builds_the_levels_there_are() {
+    let e = match Cpu::load_with(&model_dir("flyhighfg2"), &EngineOptions { autotune: false, ..Default::default() }) {
+        Ok(e) => e,
+        Err(e) if skipped(&e) => return,
+        Err(e) => panic!("engine: {e:#}"),
+    };
+    // 192 lines divide into three levels, the coarsest at 48
+    let plan = |levels: u32, iters: u32| {
+        let mut net = NetOpts::new(&e.blob);
+        (net.cascade, net.cascade_iters) = (levels, [iters; 3]);
+        plan_dump(&SessionExt::new(&e.gpu, &e.blob, &e.ops, 256, 192, 1, 256, 192, None, &net).plan_pair)
+    };
+    assert!(plan(u32::MAX, u32::MAX) == plan(3, 64));
+}
+
+#[test]
+#[ignore]
 fn a_concat_past_65535_workgroups_copies_every_element() {
     let e = match Cpu::load_with(&model_dir(""), &EngineOptions { autotune: false, ..Default::default() }) {
         Ok(e) => e,

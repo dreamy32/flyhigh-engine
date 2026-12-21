@@ -3,7 +3,7 @@
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-/// The operand names under `key` of an op. A graph that passed [`validate`] has only strings there.
+/// The operand names under `key` of an op. A graph that passed `validate` has only strings there.
 pub fn names(op: &Value, key: &str) -> Vec<String> {
     op[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
@@ -450,7 +450,8 @@ pub fn cascade(ops: &[Value], levels: u32, fine_iters: &[u32]) -> Option<Vec<Val
         }
         let mut r = renamed(&ops[rep], &sfx(l));
         let step = (top - 1 - l) as usize;
-        r["times"] = Value::from(fine_iters[step.min(fine_iters.len() - 1)].max(1));
+        // the bound `validate` puts on a graph's own repeats
+        r["times"] = Value::from(fine_iters[step.min(fine_iters.len() - 1)].clamp(1, 64));
         out.push(r);
     }
     out.extend(ops[rep + 1..].iter().cloned());

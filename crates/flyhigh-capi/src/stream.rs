@@ -1,5 +1,5 @@
 //! The Stream over C: frames with timestamps in, intervals out. Threads and errors: the crate documentation.
-use crate::core::{session_options_read, FhSessionOptions};
+use crate::core::{read_texture, session_options_read, FhSessionOptions};
 use crate::{guard, options_init, options_read, set_err, write_json};
 use flyhigh_engine::stream::classify::HeldTest;
 use flyhigh_engine::stream::{
@@ -556,62 +556,12 @@ pub unsafe extern "C" fn fh_stream_read_rgba(
             set_err("null argument");
             return -1;
         }
-        let gpu = e.gpu();
         if !s.has_output(out as usize) {
             set_err(format!("bad output slot {out} (not added, or removed)"));
             return -1;
         }
-        let (w, h, px) = (s.tex_options().w, s.tex_options().h, s.tex_options().frames.bytes_per_pixel());
-        let bpr = (w * px).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let stage = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("fh_stream_read"),
-            size: (bpr * h) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: s.output_texture(out as usize),
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &stage,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) },
-            },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-        gpu.queue.submit(Some(enc.finish()));
-        let rb = flyhigh_engine::gpu::readback::Readback::new(
-            stage,
-            Box::new(move |d: &[u8]| {
-                let row = (w * px) as usize;
-                let mut v = Vec::with_capacity(row * h as usize);
-                for y in 0..h as usize {
-                    let o = y * bpr as usize;
-                    v.extend_from_slice(&d[o..o + row]);
-                }
-                v
-            }),
-            None,
-        );
-        let v = match rb.block(gpu) {
-            Ok(v) => v,
-            Err(err) => {
-                set_err(err);
-                return -1;
-            }
-        };
-        if v.len() > cap {
-            set_err(format!("output buffer too small ({} needed)", v.len()));
-            return -1;
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(v.as_ptr(), buf, v.len());
-        }
-        v.len() as i32
+        let px = s.tex_options().frames.bytes_per_pixel();
+        unsafe { read_texture(e.gpu(), s.output_texture(out as usize), px, buf, cap) }
     })
 }
 

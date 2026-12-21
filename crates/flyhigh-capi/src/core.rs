@@ -615,22 +615,72 @@ pub unsafe extern "C" fn fh_session_read_rgba(s: *const Session, slot: u32, buf:
             set_err("null argument");
             return -1;
         }
-        let v = match s.read_rgba(slot as usize).and_then(|rb| rb.block(s.gpu())) {
-            Ok(v) => v,
-            Err(e) => {
-                set_err(e);
-                return -1;
-            }
-        };
-        if v.len() > cap {
-            set_err(format!("output buffer too small ({} needed)", v.len()));
+        if slot as usize >= s.outputs() {
+            set_err(format!("bad output slot {slot} (the session has {})", s.outputs()));
             return -1;
         }
-        unsafe {
-            std::ptr::copy_nonoverlapping(v.as_ptr(), buf, v.len());
-        }
-        v.len() as i32
+        let px = s.options().frames.bytes_per_pixel();
+        unsafe { read_texture(s.gpu(), s.output_texture(slot as usize), px, buf, cap) }
     })
+}
+
+/// A texture of `px` bytes a texel into `buf`, waiting for the GPU; bytes written or -1. `cap` is checked first.
+/// # Safety
+/// `buf` points to `cap` writable bytes.
+pub(crate) unsafe fn read_texture(
+    gpu: &flyhigh_engine::Gpu,
+    tex: &wgpu::Texture,
+    px: u32,
+    buf: *mut u8,
+    cap: usize,
+) -> i32 {
+    let (w, h) = (tex.width(), tex.height());
+    let bpr = (w * px).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let row = (w * px) as usize;
+    let n = row * h as usize;
+    if n > cap {
+        set_err(format!("output buffer too small ({n} needed)"));
+        return -1;
+    }
+    let stage = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("fh_read_rgba"),
+        size: (bpr * h) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &stage,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) },
+        },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    gpu.queue.submit(Some(enc.finish()));
+    let rb = flyhigh_engine::gpu::readback::Readback::new(
+        stage,
+        Box::new(move |d: &[u8]| {
+            // `block` decodes before it returns, while `buf` is the caller's
+            let dst = unsafe { std::slice::from_raw_parts_mut(buf, n) };
+            for (y, r) in dst.chunks_exact_mut(row).enumerate() {
+                r.copy_from_slice(&d[y * bpr as usize..][..row]);
+            }
+        }),
+        None,
+    );
+    match rb.block(gpu) {
+        Ok(()) => n as i32,
+        Err(e) => {
+            set_err(e);
+            -1
+        }
+    }
 }
 
 /// The motion of the interval (`a`, `b`); 0 or -1.

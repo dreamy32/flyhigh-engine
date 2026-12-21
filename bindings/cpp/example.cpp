@@ -45,6 +45,9 @@ int main(int argc, char** argv) try {
     s.pair(a, b);
     s.mid(0.5f, out);
     auto got = s.read(out);
+    std::vector<uint8_t> own(got.size());
+    s.read(out, own.data(), own.size());
+    if (own != got) throw fh::Error("read into the host's buffer differs from read()");
     double toMid = mae(got, frame(4.0f)), toF0 = mae(got, frame(0.0f)), toF1 = mae(got, frame(8.0f));
     std::printf("in-between: MAE to the true middle %.2f, to f0 %.2f, to f1 %.2f\n", toMid, toF0, toF1);
     std::printf("pair %.3f ms, generated frame %.3f ms\n", s.pairTimed(a, b), s.midTimed(0.5f, out));

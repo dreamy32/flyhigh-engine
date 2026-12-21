@@ -8,7 +8,7 @@ use flyhigh_engine::stream::{Classification, IntervalKind, Stream};
 use flyhigh_engine::{Costs, Engine, Model};
 use std::ffi::c_char;
 
-/// The engine's release version ("0.25.0"), NUL-terminated, static.
+/// The engine's release version ("0.25.1"), NUL-terminated, static.
 #[no_mangle]
 pub extern "C" fn fh_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char

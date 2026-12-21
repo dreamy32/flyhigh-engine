@@ -17,6 +17,36 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
   and 32->7) and the frame times stay within 1%.
   `FH_PATCH=1 flyhigh-dev microbench` times it against `tiled`. The fixed routing (`FH_NO_AUTOTUNE=1`) is unchanged.
 
+## [0.25.1] - 2026-12-20
+
+### Added
+
+- The C++ binding imports D3D11 textures (`importD3D11` and `importOutputD3D11` on `Session` and `Stream`) and reads a
+  frame into the host's own buffer (`read(slot, buf, cap)`); the Python binding reads into a writable buffer
+  (`read_into`).
+
+### Changed
+
+- The C reads (`fh_session_read_rgba`, `fh_stream_read_rgba`) copy the frame straight into the caller's buffer
+  instead of through a copy of their own. On an RTX 4060 Ti a read takes 0.3 to 0.9 ms less at 1080p (of 5 to 6 ms)
+  and about 6 ms less at 4K. `fh_session_read_rgba` refuses a buffer too small before it waits for the GPU, as
+  `fh_stream_read_rgba` does.
+- Static protection with FH_Pin and FH_Anchor on the frame's pixels reads the two source frames once a pair for both
+  instead of twice. The pair stage takes less GPU time, most on large frames: on an RTX 4060 Ti 2 to 4 % less at
+  720p, 4 to 10 % at 1080p and 15 to 20 % at 4K, on a GTX 1080 one to two percent, on a GTX 1660 Super the same as
+  before. The frames are the same bit for bit.
+
+### Fixed
+
+- A session did not open ("the device cannot hold this plan") when its `tune` table, or the tune cache, named a
+  convolution kernel the device does not run: a table recorded with the tensor cores on and given to a device or an
+  engine without them, or a damaged cache file. Such a choice is now left out, and the shape gets the kernel it would
+  get without the table.
+- A run without the autotune, or on a GPU without timestamp queries, wrote its fixed kernel choices to the tune cache
+  as if it had timed them, so later runs with the autotune never timed those shapes.
+- `NetOpts::cascade` of 29 levels or more panicked while the plan was built; the levels the frame does not divide
+  into are left out, as below 29.
+
 ## [0.25.0] - 2026-12-19
 
 ### Added
