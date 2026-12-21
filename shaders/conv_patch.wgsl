@@ -58,7 +58,7 @@ fn step4(a: vec4<f32>, b: vec4<f32>) {
 // f16 round of the activation, then the residual add (bit-equal to the unfused path)
 fn fin(r: f32, idx: u32) -> f16 {
     let h = f16(r);
-    if (p.residual == 1u) { return f16(f32(h) + f32(res[idx])); }
+    if (p.residual == 1u) { return h + res[idx]; }
     return h;
 }
 // 4 outputs of channel co at row oy, columns ox.. (the row may end inside them)

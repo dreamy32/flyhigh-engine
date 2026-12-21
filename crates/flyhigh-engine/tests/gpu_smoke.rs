@@ -535,9 +535,9 @@ fn a_fused_residual_is_the_stored_activation_plus_the_residual() {
             runs += 1;
         };
         let tiles: &[(u8, u32)] = match (cout > 32, stride) {
-            (true, 1) => &[(0, 32), (1, 32), (2, 32), (3, 32), (4, 32)],
-            (true, _) => &[(0, 32)],
-            _ => &[(0, 32), (0, 16)],
+            (true, 1) => &[(0, 32), (1, 32), (2, 32), (3, 32), (4, 32), (5, 32), (6, 32)],
+            (true, _) => &[(0, 32), (5, 32), (6, 32)],
+            _ => &[(0, 32), (0, 16), (5, 32)],
         };
         for &(variant, tn_small) in tiles {
             for ks in [1, 4] {
@@ -556,7 +556,7 @@ fn a_fused_residual_is_the_stored_activation_plus_the_residual() {
             }
         }
     }
-    assert_eq!(runs, 32);
+    assert_eq!(runs, 46);
 }
 
 // the patch kernels (`conv_patch.wgsl`, `TiledOpts` variants 5 and 6) sum the same terms in the same order as the row
