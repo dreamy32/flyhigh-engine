@@ -580,9 +580,9 @@ fn a_fused_residual_is_the_stored_activation_plus_the_residual() {
             runs += 1;
         };
         let tiles: &[(u8, u32)] = match (cout > 32, stride) {
-            (true, 1) => &[(0, 32), (1, 32), (2, 32), (3, 32), (4, 32)],
-            (true, _) => &[(0, 32)],
-            _ => &[(0, 32), (0, 16)],
+            (true, 1) => &[(0, 32), (1, 32), (2, 32), (3, 32), (4, 32), (5, 32), (6, 32)],
+            (true, _) => &[(0, 32), (5, 32), (6, 32)],
+            _ => &[(0, 32), (0, 16), (5, 32)],
         };
         for &(variant, tn_small) in tiles {
             for ks in [1, 4] {
@@ -601,7 +601,76 @@ fn a_fused_residual_is_the_stored_activation_plus_the_residual() {
             }
         }
     }
-    assert_eq!(runs, 32);
+    assert_eq!(runs, 46);
+}
+
+// the patch kernels (`conv_patch.wgsl`, `TiledOpts` variants 5 and 6) sum the same terms in the same order as the row
+// strip at the same split-K: compared with it at stride 1 and 2, with and without a residual or skipped zero
+// channels, on frames the patches don't divide. Bit-equal on an RTX 5070 Ti and on a Radeon 890M under D3D12; on the
+// 890M under Vulkan 6 of the 1,648,512 values differ, so a run may have a few values a rounding step off
+#[test]
+#[ignore]
+fn patch_convs_match_the_row_strip() {
+    use flyhigh_engine::{ConvArgs, Tensor, TiledOpts};
+    let Some(e) = engine() else { return };
+    let gpu = &e.gpu;
+    let noise = |n: u32, k: u32| -> Vec<f32> {
+        (0..n).map(|i| ((i.wrapping_mul(k) >> 7) % 1000) as f32 / 1000.0 - 0.5).collect()
+    };
+    let (mut runs, mut differ, mut values) = (0, 0, 0);
+    for (cin, cout, h, w, stride, zero) in [
+        (64u32, 64u32, 21u32, 37u32, 1u32, (0u32, 0u32)),
+        (155, 48, 24, 40, 1, (82, 130)),
+        (32, 64, 26, 50, 2, (0, 0)),
+        (40, 24, 23, 41, 1, (5, 31)),
+        (24, 8, 30, 34, 2, (0, 0)),
+        (3, 32, 33, 61, 2, (0, 0)),
+    ] {
+        let mut xin = noise(cin * h * w, 7919);
+        xin[(zero.0 * h * w) as usize..(zero.1 * h * w) as usize].fill(0.0);
+        let x = Tensor { buf: gpu.buf(&xin), c: cin, h, w, c0: 0, scale: 1.0 };
+        let (bb, kp, np) =
+            gpu.buildb(&noise(cout * cin * 9, 104729).iter().map(|v| v * 0.1).collect::<Vec<_>>(), cin, cout);
+        let (bias, slope) = (gpu.buf(&noise(cout, 31)), gpu.buf(&vec![0.2f32; cout as usize]));
+        let args = ConvArgs { x: &x, weights: &bb, bias: &bias, slope: &slope, cin, cout, kp, np, cinp: 0, stride };
+        let (shape, _) = gpu.conv_tiled_with(&args, TiledOpts::default(), None);
+        let (ho, wo) = (shape.h, shape.w);
+        let res = Tensor { buf: gpu.buf(&noise(cout * ho * wo, 613)), c: cout, h: ho, w: wo, c0: 0, scale: 1.0 };
+        let patches: &[u8] = if cout > 32 { &[5, 6] } else { &[5] };
+        for ks in [1, 2, 4] {
+            for with_res in [false, true] {
+                let run = |variant: u8| {
+                    let opts = TiledOpts { variant, ks, tn_small: 32, zero };
+                    let (out, steps) = gpu.conv_tiled_with(&args, opts, with_res.then_some(&res));
+                    gpu.replay(&steps);
+                    gpu.wait();
+                    gpu.readback(&out.buf, out.n())
+                };
+                let strip = run(0);
+                assert!(strip.iter().any(|v| *v != 0.0));
+                // an f16 step of the largest output
+                let step = strip.iter().fold(0f32, |m, v| m.max(v.abs())) / 1024.0;
+                for &variant in patches {
+                    let patch = run(variant);
+                    let off: Vec<f32> = (patch.iter().zip(&strip))
+                        .filter(|(a, b)| a.to_bits() != b.to_bits())
+                        .map(|(a, b)| (a - b).abs())
+                        .collect();
+                    let what = format!(
+                        "{cin}->{cout} {w}x{h} stride {stride} variant {variant} split {ks} residual {with_res}"
+                    );
+                    // a tie is one f32 in 8192
+                    assert!(off.len() <= 1 + strip.len() / 4096, "{what}: {} values differ", off.len());
+                    assert!(off.iter().all(|d| *d <= step), "{what}: more than a rounding step apart");
+                    differ += off.len();
+                    values += strip.len();
+                    runs += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(runs, 54);
+    eprintln!("{}: {differ} of {values} values a rounding step off the row strip", gpu.name);
 }
 
 // a coarse cascade level can have a plane of an odd size, or of one not a multiple of 4 (1440 x 1080 and 2560 x 1080

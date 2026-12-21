@@ -14,9 +14,10 @@ pub const CAND_TILED8P: u8 = 9; // tiled8 with register prefetch of the next K-s
 pub const CAND_DIRECT2: u8 = 10; // direct with the K loop split between two subgroups (fdirect32k2)
 pub const CAND_WINO: u8 = 11; // Winograd F(4x4,3x3), stride 1: transforms + batched FMA GEMM, 128-tile blocks
 pub const CAND_WINO64: u8 = 12; // the same with 64-tile GEMM blocks (more workgroups for small frames)
-pub const CAND_NAMES: [&str; 13] = [
+pub const CAND_PATCH: u8 = 13; // tiled over 16x4 / 16x8 output patches: the input patch staged once, tiled's sum order
+pub const CAND_NAMES: [&str; 14] = [
     "direct", "tc", "tiled", "tiled8", "direct64", "tiled16", "tiledn8", "tiled88", "tiledm32", "tiled8p", "direct2",
-    "wino", "wino64",
+    "wino", "wino64", "patch",
 ];
 pub fn cand_name(c: u8) -> String {
     let ks = c >> 4;
@@ -30,6 +31,15 @@ pub fn cand_name(c: u8) -> String {
 pub fn wino_list(stride: u32) -> Vec<u8> {
     if stride == 1 && std::env::var_os("FH_NO_WINO").is_none() {
         vec![CAND_WINO, CAND_WINO64]
+    } else {
+        vec![]
+    }
+}
+/// The patch candidate for a conv: stride 1, unsplit. At stride 2 the row strip was the faster one on every GPU timed,
+/// and the split variants won only narrow convs that weigh nothing in a frame.
+pub fn patch_list(stride: u32) -> Vec<u8> {
+    if stride == 1 {
+        vec![CAND_PATCH | 1 << 4]
     } else {
         vec![]
     }

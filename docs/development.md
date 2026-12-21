@@ -72,6 +72,7 @@ the others in any host: `FH_COOP_ANY`, the rows from `FH_STILL` down, and the va
 | `FH_TUNE_VERBOSE=1` | print every autotune decision |
 | `FH_TRY_ALL=1` (or `FH_TRY_DIRECT64=1`) | also time the kernels that never won on the RTX 5090 (direct64, tiledm32, and tiled8p on GPUs with tensor cores) |
 | `FH_NO_WINO=1` | leave the Winograd candidates out of the autotune |
+| `FH_PATCH=1` | `microbench`: the patch kernels (`conv_patch.wgsl`) against `tiled` on the portable convs of FlyHighFG2 / FG2s, with and without split-K, and how many of their output values differ |
 | `FH_NO_DIRECT=1`, `FH_DIRECT16=1`, `FH_NAIVE=1`, `FH_KSPLIT=<n>` | force kernel choices (A/B experiments) |
 | `FH_NO_ZSKIP=1`, `FH_NO_CARRY=1` | tiled convs run every K tile, also over constant-zero input channels; frame B's encoder features are never taken over as frame A (A/B of the two) |
 | `FH_NO_ARENA=1` | no buffer reuse inside a plan (memory comparison) |

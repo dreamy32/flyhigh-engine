@@ -23,10 +23,11 @@ pub struct ConvArgs<'a> {
 
 /// How the portable tiled kernel is instantiated (the autotuner's knobs). `variant` (cout > 32): 0 = tconv 64x64
 /// (256 thr, 4x4), 1 = tconv8 128x64 (256 thr, 8x4), 2 = tconv88 128x64 (128 thr, 8x8), 3 = tconvm32 32x64 (128 thr,
-/// 4x4), 4 = tconv8p (tconv8 with register prefetch). `ks`: split-K count, 0 = heuristic (fill >= 512 workgroups,
-/// <= 8 splits). `tn_small` (cout <= 32): N tile 32 / 16 / 8 (B is padded to 32 columns so any of them may read it).
-/// `zero`: input channels `[a, b)` that hold zeros on every run (a concat of constant zero tensors); the K tiles
-/// wholly inside them are left out, which changes no bit of the output. `(0, 0)` = none.
+/// 4x4), 4 = tconv8p (tconv8 with register prefetch); any cout: 5 = tconvp (tconv's tile over a 16x4 output patch,
+/// 16x8 x 32 ch for cout <= 32), 6 = tconvp8 (8x8 patch, microbench). `ks`: split-K count, 0 = heuristic (fill >= 512
+/// workgroups, <= 8 splits). `tn_small` (cout <= 32): N tile 32 / 16 / 8 (B is padded to 32 columns so any of them may
+/// read it). `zero`: input channels `[a, b)` that hold zeros on every run (a concat of constant zero tensors); the K
+/// tiles wholly inside them are left out, which changes no bit of the output. `(0, 0)` = none.
 #[derive(Clone, Copy)]
 pub struct TiledOpts {
     pub variant: u8,
@@ -155,7 +156,22 @@ impl Gpu {
         // the residual dummy must differ from the `part` one: a buffer can't be bound read-only and read-write at once
         let resb: &Buffer = res.map(|r| &*r.buf).unwrap_or(&self.ones);
         let res_on = res.is_some() as u32;
-        let (ker, tm, tn) = if cout <= 32 {
+        // the patch kernels (`conv_patch.wgsl`): the tiles of tconv / tconv32 over output patches instead of row
+        // strips, so the same split-K heuristic; strides above 2 (none in the models) keep the row strip
+        let patch = matches!(opts.variant, 5 | 6) && c.stride <= 2;
+        let s2 = c.stride == 2;
+        // (kernel, patch width, patch height)
+        let pk = match (cout <= 32, opts.variant == 6, s2) {
+            (true, _, false) => ("tconvp32", 16u32, 8u32),
+            (true, _, true) => ("tconvp32s2", 16, 8),
+            (false, false, false) => ("tconvp", 16, 4),
+            (false, false, true) => ("tconvps2", 16, 4),
+            (false, true, false) => ("tconvp8", 8, 8),
+            (false, true, true) => ("tconvp8s2", 8, 8),
+        };
+        let (ker, tm, tn) = if patch {
+            (pk.0, pk.1 * pk.2, if cout <= 32 { 32 } else { 64 })
+        } else if cout <= 32 {
             (
                 match opts.tn_small {
                     8 => "tconvn8",
@@ -176,6 +192,7 @@ impl Gpu {
         };
         debug_assert!(c.np.is_multiple_of(tn));
         let (gx, gy) = (if cout <= 32 { cout.div_ceil(tn) } else { c.np / tn }, m.div_ceil(tm));
+        let gy_run = if patch { wout.div_ceil(pk.1) * hout.div_ceil(pk.2) } else { gy };
         let kt_count = c.kp / 16;
         let mut ksplit = if opts.ks > 0 {
             opts.ks.min(kt_count.max(1))
@@ -203,12 +220,13 @@ impl Gpu {
         let ip = self.gemm_params_z(c, (hout, wout), ksplit, if ksplit <= 1 { res_on } else { 0 }, zskip);
         let ins = [&*c.x.buf, c.weights, c.bias, c.slope];
         if ksplit <= 1 {
-            let s = self.compute_step_ex(ker, &ins, bytemuck::bytes_of(&ip), &out, &[&self.zero, resb], (gx, gy, 1));
+            let s =
+                self.compute_step_ex(ker, &ins, bytemuck::bytes_of(&ip), &out, &[&self.zero, resb], (gx, gy_run, 1));
             return (Tensor { buf: out, c: cout, h: hout, w: wout, c0: 0, scale: 1.0 }, vec![s]);
         }
         let part = self.alloc_f32((ksplit * cout * m) as usize);
         self.note_scratch(&part);
-        let s1 = self.compute_step_ex(ker, &ins, bytemuck::bytes_of(&ip), &out, &[&part, resb], (gx, gy, ksplit));
+        let s1 = self.compute_step_ex(ker, &ins, bytemuck::bytes_of(&ip), &out, &[&part, resb], (gx, gy_run, ksplit));
         let rp = SplitKParams { n: cout, m, splits: ksplit, residual: res_on };
         let s2 = self.compute_step_ex(
             "skreduce",

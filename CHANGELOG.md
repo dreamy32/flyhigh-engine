@@ -5,6 +5,19 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+### Added
+
+- `patch`, an autotune candidate for the portable convs at stride 1, unsplit: `tiled`'s tile over a 16x4 output patch
+  (16x8 for 32 output channels or fewer) that stages the input patch with its border once per 4 input channels, so the
+  9 taps read it from workgroup memory instead of gathering it from the tensor. It sums the same terms in the same
+  order as `tiled` at the same split-K: bit-equal to it on an RTX 5070 Ti and on a Radeon 890M under D3D12, and on the
+  890M under Vulkan 6 of the 1.6 million values the GPU test compares are a rounding step off. The autotuner takes it
+  only where it times 5% faster than the others. On a Radeon 890M (integrated, RDNA 3.5, portable f16) with
+  FlyHighFG2's precise motion at 1920x1056 the GPU time for 30 -> 120 fps drops by 5% under D3D12 and 2% under Vulkan
+  (6% at 1408x800 under Vulkan; the other sizes stay within the noise). On NVIDIA cards Winograd leads on the wide
+  convs and the frame times stay within 1%.
+  `FH_PATCH=1 flyhigh-dev microbench` times it against `tiled`. The fixed routing (`FH_NO_AUTOTUNE=1`) is unchanged.
+
 ### Changed
 
 - The Winograd 3x3 convolutions keep their transformed input tiles in f16 on the f16 path (they were f32), halving

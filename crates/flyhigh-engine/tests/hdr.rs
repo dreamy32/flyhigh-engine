@@ -13,7 +13,8 @@ fn model_dir() -> PathBuf {
 }
 
 fn engine() -> Option<Engine> {
-    match Engine::new(&EngineOptions::default()) {
+    // the fixed routing: the largest difference between two forms of a frame moves with the kernels the timing picks
+    match Engine::new(&EngineOptions { autotune: false, ..EngineOptions::default() }) {
         Ok(e) => Some(e),
         Err(e) => {
             eprintln!("skipped: {e:#}");

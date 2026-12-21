@@ -187,8 +187,79 @@ fn width_sweep(gpu: &Gpu) {
     }
 }
 
+// the patch kernels (TiledOpts variant 5: 16x4 outputs, 16x8 at cout <= 32; 6: 8x8) against the row-strip tiled kernel
+// of the same tile, on the portable convs of FlyHighFG2 / FG2s: GPU ms per conv, and how many output values differ
+fn patch_bench(gpu: &Gpu) {
+    let rep = |steps: &[Step], n: usize| -> Vec<Step> {
+        (0..n).flat_map(|_| steps.iter().map(flyhigh_engine::clone_step)).collect()
+    };
+    let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+    println!("\n-- patch microbench: row strip (tiled) vs output patch, GPU ms per conv, best of 60 x N --");
+    println!(
+        "  {:<26} {:>5} {:>8} {:>8} {:>8} {:>7}  same bits",
+        "conv", "split", "tiled", "patch", "patch8", "best/t"
+    );
+    for (cin, cout, h, w, stride, zero) in [
+        (163u32, 64u32, 132u32, 240u32, 1u32, (0u32, 0u32)),
+        (64, 64, 132, 240, 1, (0, 0)),
+        (163, 64, 66, 120, 1, (0, 0)),
+        (163, 64, 66, 120, 1, (99, 163)),
+        (64, 64, 66, 120, 1, (0, 0)),
+        (96, 96, 33, 60, 1, (0, 0)),
+        (32, 64, 66, 120, 2, (0, 0)),
+        (72, 32, 132, 240, 1, (0, 0)),
+        (32, 32, 132, 240, 1, (0, 0)),
+        (64, 32, 132, 240, 1, (0, 0)),
+        (32, 32, 66, 120, 1, (0, 0)),
+        (3, 32, 264, 480, 2, (0, 0)),
+        (64, 7, 132, 240, 1, (0, 0)),
+    ] {
+        let xin: Vec<f32> = (0..(cin * h * w)).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+        let x = Tensor { buf: gpu.buf(&xin), c: cin, h, w, c0: 0, scale: 1.0 };
+        let wf: Vec<f32> =
+            (0..(cout * cin * 9)).map(|i| (((i * 104729) % 1000) as f32 / 1000.0 - 0.5) * 0.05).collect();
+        let bias = gpu.buf(&vec![0.01f32; cout as usize]);
+        let slope = gpu.buf(&vec![0.2f32; cout as usize]);
+        let (bb, kp, np) = gpu.buildb(&wf, cin, cout);
+        let a = ConvArgs { x: &x, weights: &bb, bias: &bias, slope: &slope, cin, cout, kp, np, cinp: 0, stride };
+        const N: usize = 20;
+        for ks in [0u32, 1] {
+            let run = |variant: u8| -> (f64, Vec<f32>) {
+                let (o, s) = gpu.conv_tiled_with(&a, TiledOpts { variant, ks, zero, ..Default::default() }, None);
+                let t = gpu.gpu_time_ms(&rep(&s, N)) / N as f64;
+                gpu.replay(&s);
+                gpu.wait();
+                (t, gpu.readback(&o.buf, o.n()))
+            };
+            let (t0, r0) = run(0);
+            let (t5, r5) = run(5);
+            let (t6, d6) = if cout > 32 {
+                let (t, r) = run(6);
+                (t, bits(&r0, &r))
+            } else {
+                (f64::NAN, 0)
+            };
+            let d5 = bits(&r0, &r5);
+            println!(
+                "  {:<26} {:>5} {:>8.4} {:>8.4} {:>8.4} {:>+6.1}%  {}",
+                format!("{cin}->{cout} @{w}x{h} s{stride}{}", if zero.1 > 0 { " z" } else { "" }),
+                if ks == 0 { "heur".to_string() } else { format!("k{ks}") },
+                t0,
+                t5,
+                t6,
+                100.0 * (t5.min(if t6.is_nan() { f64::INFINITY } else { t6 }) / t0 - 1.0),
+                if d5 == 0 && d6 == 0 { "yes".to_string() } else { format!("NO ({d5}, {d6} values differ)") }
+            );
+        }
+    }
+}
+
 pub fn run() -> Result<()> {
     let gpu = Gpu::new()?;
+    if std::env::var_os("FH_PATCH").is_some() {
+        patch_bench(&gpu);
+        return Ok(());
+    }
     if std::env::var_os("FH_WIDTHS").is_some() {
         width_sweep(&gpu);
         return Ok(());

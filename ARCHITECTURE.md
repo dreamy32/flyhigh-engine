@@ -605,7 +605,10 @@ Convs are 3x3 implicit GEMMs, f16 in and out, f32 accumulation, bias + PReLU (+ 
   no gather) and `tc` (gathering);
 - portable FMA kernels, everywhere including the browser: `tiled` (4x4 register block, several tile shapes),
   `tiled8` (8x4), `tiled88` (8x8) and, without tensor cores, `tiled8p` (`tiled8` with the next K step loaded ahead),
-  each optionally split along K (`splitk_reduce`) when a layer has too few output tiles to fill the GPU;
+  each optionally split along K (`splitk_reduce`) when a layer has too few output tiles to fill the GPU; and, at
+  stride 1 and unsplit, `patch` (`tiled`'s tile over a 16x4 output patch, 16x8 for 32 channels or fewer: the input
+  patch with its border is staged once per 4 input channels and the 9 taps read it from workgroup memory, where
+  `tiled` gathers each tap from the tensor; the same terms summed in the same order as `tiled`);
 - Winograd F(4x4,3x3) for stride 1, also portable: `wino4_in` transforms 6x6 input patches, `wino_gemm` (128-tile
   blocks) or `wino_gemm64` multiplies once per transform point against weights transformed at build, `wino4_out`
   transforms back with bias, PReLU and the residual. A quarter of the multiplies of the direct conv, for the traffic
