@@ -101,8 +101,55 @@ pub fn shader_f32(src: &str) -> String {
     out
 }
 
+/// Kernels that keep the guard naga puts in every loop because one of their loops is not a counted `for`. The guard is
+/// a counter that ends a loop that would never end, since a driver may miscompile one. It costs GPU time in the hot
+/// kernels, so `Gpu::pipeline` compiles the kernels with counted loops only without it. A counted loop steps its
+/// counter by a constant towards a bound its body leaves alone, so it ends for any bound a step or more below the
+/// integer range, as the engine's sizes and counts all are. A test holds this list to exactly the kernels with any
+/// other loop.
+const LOOPS_NEED_THE_GUARD: &[&str] = &[
+    "render",
+    "render_static",
+    "render_tex",
+    "render_tex_f16",
+    "render_tex_10",
+    "anchor_raise",
+    "anchor_hold",
+    "pick_rows",
+    "pick_cols",
+    "near_k",
+    "crosswind_votes",
+    "crosswind_box",
+    "gm_fit_reduce",
+    "gm_box_h",
+    "gm_box_v",
+    "gm_stats",
+    "keep_static_age",
+    "keep_static_age_tex",
+];
+
+/// Kernels with counted loops that keep the guard all the same: without it a compiler rounds their sums differently
+/// and the output changes in its low bits (`gmatch` on DX12 on an RTX 5070 Ti; `tex_down_sep`, `fine_a` and
+/// `contrail_feats` on Vulkan and `contrail_feats`, `anchor_edges`, `convex`, `keep_static_change_pin` and
+/// `photo_stats` on DX12 on a Radeon 890M). Every other kernel gives the same bits either way on both.
+const BITS_NEED_THE_GUARD: &[&str] = &[
+    "gmatch",
+    "tex_down_sep",
+    "fine_a",
+    "contrail_feats",
+    "anchor_edges",
+    "convex",
+    "keep_static_change_pin",
+    "photo_stats",
+];
+
 /// Compile one compute pipeline from WGSL; `f32` = the device runs the f32 path, so the f16 source is rewritten first.
 pub fn make_pipe(device: &wgpu::Device, f32: bool, label: &str, src: &str, ep: &str) -> wgpu::ComputePipeline {
+    pipe(device, f32, label, src, ep, true)
+}
+
+/// `make_pipe`, with or without naga's loop guard. Without it is for a source whose loops all end by themselves.
+fn pipe(device: &wgpu::Device, f32: bool, label: &str, src: &str, ep: &str, loop_guard: bool) -> wgpu::ComputePipeline {
     let f32_src;
     let src = if f32 {
         f32_src = shader_f32(src);
@@ -110,10 +157,12 @@ pub fn make_pipe(device: &wgpu::Device, f32: bool, label: &str, src: &str, ep: &
     } else {
         src
     };
-    let m = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Wgsl(src.into()),
-    });
+    let desc = wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) };
+    let mut checks = wgpu::ShaderRuntimeChecks::checked();
+    checks.force_loop_bounding = loop_guard;
+    // SAFETY: every check stays on but the loop guard, and the one caller that drops it does so only for the engine's
+    // own kernels whose loops are counted `for` loops (`a_kernel_keeps_its_loop_guard_unless_its_loops_are_counted`).
+    let m = unsafe { device.create_shader_module_trusted(desc, checks) };
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some(label),
         layout: None,
@@ -433,7 +482,10 @@ impl Gpu {
         let (src, ep) = kernel_source(name).unwrap_or_else(|| panic!("unknown kernel {name}"));
         #[cfg(not(target_arch = "wasm32"))]
         let t0 = std::time::Instant::now();
-        let p = Rc::new(make_pipe(&self.device, self.f32_mode, name, &src, ep));
+        // a name outside the lists the loop test walks keeps the guard
+        let loop_guard =
+            LOOPS_NEED_THE_GUARD.contains(&name) || BITS_NEED_THE_GUARD.contains(&name) || kernel_name(name).is_none();
+        let p = Rc::new(pipe(&self.device, self.f32_mode, name, &src, ep, loop_guard));
         #[cfg(not(target_arch = "wasm32"))]
         if std::env::var_os("FH_PIPE_TIMES").is_some() {
             eprintln!("pipeline {name}: {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
@@ -482,6 +534,151 @@ mod tests {
         }
         assert_eq!(super::kernel_name("not a kernel"), None);
         assert_eq!(super::kernel_name("classify"), Some("classify"));
+    }
+
+    /// `Ok` when every loop of a WGSL source is a counted `for`: its counter steps up by a constant below a bound that
+    /// is plain arithmetic, or up to a constant, or shifts right down to zero, and its body assigns neither the counter
+    /// nor a name its bound uses. A constant is a literal or a product of `UPPER_CASE` names and literals. The check is
+    /// textual and strict: it does not follow calls, and a loop in a form it does not know is not counted.
+    fn counted_loops_only(src: &str) -> Result<(), String> {
+        let code: String = src.lines().map(|l| l.split("//").next().unwrap()).collect::<Vec<_>>().join("\n");
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let constant = |k: &str| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase() || "u_* ".contains(c))
+        };
+        let arithmetic = |b: &str| !b.is_empty() && b.chars().all(|c| word(c) || " .*+-/(),".contains(c));
+        // whether `body` assigns `name`, or a field or an element of it, or takes its address
+        let writes = |body: &str, name: &str| {
+            body.match_indices(name).any(|(at, _)| {
+                let (head, mut rest) = (&body[..at], &body[at + name.len()..]);
+                if head.ends_with(word) || rest.starts_with(word) || head.trim_end().ends_with('.') {
+                    return false; // part of a longer name, or a field of something else
+                }
+                if head.trim_end().ends_with('&') && !head.trim_end().ends_with("&&") {
+                    return true;
+                }
+                loop {
+                    rest = rest.trim_start();
+                    if let Some(field) = rest.strip_prefix('.') {
+                        rest = field.trim_start_matches(word);
+                    } else if rest.starts_with('[') {
+                        let mut depth = 0;
+                        let close = rest.char_indices().find(|&(_, c)| {
+                            depth += (c == '[') as i32 - (c == ']') as i32;
+                            depth == 0
+                        });
+                        match close {
+                            Some((i, _)) => rest = &rest[i + 1..],
+                            None => return true,
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let ops = ["++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", ">>=", "<<="];
+                ops.iter().any(|op| rest.starts_with(op)) || (rest.starts_with('=') && !rest.starts_with("=="))
+            })
+        };
+        let mut at = 0;
+        for w in code.split(|c: char| !word(c)) {
+            let end = at + w.len();
+            if w == "loop" || w == "while" {
+                return Err(format!("a `{w}` statement"));
+            }
+            if w == "for" {
+                let rest = code[end..].trim_start();
+                let mut depth = 0;
+                let close = rest.char_indices().find(|&(_, c)| {
+                    depth += (c == '(') as i32 - (c == ')') as i32;
+                    depth == 0
+                });
+                let close = match close {
+                    Some((i, _)) if rest.starts_with('(') => i,
+                    _ => return Err("a `for` without a header".into()),
+                };
+                let head = &rest[1..close];
+                let block = rest[close + 1..].trim_start();
+                let mut depth = 0;
+                let close = block.char_indices().find(|&(_, c)| {
+                    depth += (c == '{') as i32 - (c == '}') as i32;
+                    depth == 0
+                });
+                let body = match close {
+                    Some((i, _)) if block.starts_with('{') => &block[..i],
+                    _ => return Err(format!("`for ({head})` without a block")),
+                };
+                let part: Vec<&str> = head.split(';').map(str::trim).collect();
+                let &[init, cond, step] = part.as_slice() else { return Err(format!("`for ({head})`")) };
+                let v = init.strip_prefix("var ").unwrap_or("").split(|c: char| !word(c)).next().unwrap();
+                let tail = |s: &str, lead: String| s.strip_prefix(lead.as_str()).map(|r| r.trim().to_string());
+                let k = tail(step, format!("{v} +=")).or_else(|| tail(step, format!("{v} = {v} +")));
+                let up = step == format!("{v}++") || k.as_deref().is_some_and(constant);
+                let shift = tail(step, format!("{v} >>=")).or_else(|| tail(step, format!("{v} = {v} >>")));
+                let down = shift.as_deref().is_some_and(constant);
+                let le = tail(cond, format!("{v} <="));
+                let lt = if le.is_some() { None } else { tail(cond, format!("{v} <")) };
+                let ends = (up && (lt.as_deref().is_some_and(arithmetic) || le.as_deref().is_some_and(constant)))
+                    || (down && (cond == format!("{v} > 0u") || cond == format!("{v} > 0")));
+                let bound = lt.or(le).unwrap_or_default();
+                let names = bound.split(|c: char| !word(c)).filter(|n| n.starts_with(|c: char| !c.is_ascii_digit()));
+                if v.is_empty() || !ends || std::iter::once(v).chain(names).any(|n| !n.is_empty() && writes(body, n)) {
+                    return Err(format!("`for ({head})`"));
+                }
+            }
+            at = end + code[end..].chars().next().map_or(0, char::len_utf8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_loop_form_check_tells_counted_loops_from_the_rest() {
+        for ok in [
+            "for (var i = 0u; i < n; i++) { x[i] = n; }",
+            "for (var kt: u32 = sg * half; kt < min(count, (sg + 1u) * half); kt = kt + 1u) { acc += w[kt]; }",
+            "for (var e: u32 = lid.x; e < KS * AW; e = e + TX * TY) {}",
+            "for (var i = li; i < n; i += 256u) {}",
+            "for (var dy = -1; dy <= 1; dy++) { if (dy == 0) { continue; } }",
+            "for (var dx = -REACH; dx <= REACH; dx++) {}",
+            "for (var off = 128u; off > 0u; off >>= 1u) {}",
+            "for (var s = 4u; s > 0u; s = s >> 1u) {}",
+            "// loop { }\nlet looped = 1;",
+        ] {
+            assert_eq!(counted_loops_only(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "loop { if (done) { break; } }",
+            "while (x < 3) { x++; }",
+            "for (var s = 1u; s <= p.reach; s++) {}",
+            "for (var i = 0u; i < n; i += step) {}",
+            "for (var i = n; i >= 0u; i--) {}",
+            "for (var dy = -1; dy <= 1 && open; dy++) {}",
+            "for (var i = 0u; i < n || more; i++) {}",
+            "for (var i = 0u; i < n; i++) { i = 0u; }",
+            "for (var i = 0u; i < n; i++) { if (grow) { n += 1u; } }",
+            "for (var i = 0u; i < p.n; i++) { p.n = i + 2u; }",
+            "for (var i = 0u; i < n; i++) { bump(&n); }",
+        ] {
+            assert!(counted_loops_only(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_kernel_keeps_its_loop_guard_unless_its_loops_are_counted() {
+        let kernels = super::KERNELS.iter().chain(crate::gmhs::PIPES.iter().map(|(k, _, _)| k));
+        let mut wrong = Vec::new();
+        for name in kernels.chain(crate::hdr::KERNELS) {
+            let (src, _) = super::kernel_source(name).unwrap();
+            match (counted_loops_only(&src), super::LOOPS_NEED_THE_GUARD.contains(name)) {
+                (Err(e), false) => wrong.push(format!("{name} needs the loop guard: {e}")),
+                (Ok(()), true) => wrong.push(format!("{name} has counted loops only and is on the list")),
+                _ => {}
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        for k in super::LOOPS_NEED_THE_GUARD.iter().chain(super::BITS_NEED_THE_GUARD) {
+            assert_eq!(super::kernel_name(k), Some(*k));
+        }
+        assert!(super::BITS_NEED_THE_GUARD.iter().all(|k| !super::LOOPS_NEED_THE_GUARD.contains(k)));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
