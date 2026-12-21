@@ -39,7 +39,7 @@ fn gather4(k: u32, px: Pix4) -> vec4<f32> {
 }
 fn fin(r: f32, idx: u32) -> f16 {
     let h = f16(r);
-    if (p.residual == 1u) { return f16(f32(h) + f32(res[idx])); }
+    if (p.residual == 1u) { return h + res[idx]; }
     return h;
 }
 fn store4(co: u32, mb: u32, acc: vec4<f32>) {

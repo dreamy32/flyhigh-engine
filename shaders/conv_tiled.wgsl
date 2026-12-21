@@ -41,9 +41,11 @@ fn gather4(k: u32, px: Pix4) -> vec4<f32> {
                      ld(ci, px.yb.z + ky, px.xb.z + kx, px.ok.z), ld(ci, px.yb.w + ky, px.xb.w + kx, px.ok.w));
 }
 
-fn fin(r: f32, idx: u32) -> f16 {   // f16 round of the activation, then the residual add (bit-equal to the unfused path)
+// f16 round of the activation, then the residual add (bit-equal to the unfused path). The sum stays in the tensor
+// type: a compiler may fold f32(f16(r)) back to r
+fn fin(r: f32, idx: u32) -> f16 {
     let h = f16(r);
-    if (p.residual == 1u) { return f16(f32(h) + f32(res[idx])); }
+    if (p.residual == 1u) { return h + res[idx]; }
     return h;
 }
 fn store4(co: u32, mb: u32, acc: vec4<f32>) {

@@ -26,6 +26,14 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
   FlyHighFG2's precise motion at 1920x1056 on an RTX 5070 Ti, the pair stage and the t-network are 7 to 8% faster;
   on three 60 fps clips the mean PSNR of the generated middle frames moves by less than 0.005 dB.
 
+### Fixed
+
+- A convolution that adds its residual in the same kernel stores what the two steps store: the activation rounded
+  to the tensor's type, then the sum. NVIDIA's shader compiler left the first rounding out, so the stored value
+  depended on how it had built each kernel, and two kernels that compute the same convolution could differ in the
+  last bit. On NVIDIA cards with f16 tensors and the tensor cores off the frames change a little; with the tensor
+  cores on and with f32 tensors nothing changes.
+
 ## [0.25.1] - 2026-12-20
 
 ### Added
