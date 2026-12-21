@@ -7,7 +7,7 @@ struct P { n: u32, m: u32, z: u32, res_on: u32 };
 @group(0) @binding(3) var<storage, read_write> outp: array<f16>;   // [n][m]
 @group(0) @binding(4) var<uniform> p: P;
 @group(0) @binding(5) var<storage, read> res: array<f16>;         // optional fused residual (res_on == 1)
-fn fin(r: f32, idx: u32) -> f16 { let h = f16(r); if (p.res_on == 1u) { return f16(f32(h) + f32(res[idx])); } return h; }
+fn fin(r: f32, idx: u32) -> f16 { let h = f16(r); if (p.res_on == 1u) { return h + res[idx]; } return h; }
 
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {

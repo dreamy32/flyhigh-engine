@@ -12,7 +12,7 @@ fn put(co: u32, y: u32, x: u32, v: f32, b: f32, s: f32) {
     let i = (co * p.h + y) * p.w + x;
     let a = v + b;
     let h = f16(select(s * a, a, a > 0.0));
-    if (p.residual == 1u) { outp[i] = f16(f32(h) + f32(res[i])); } else { outp[i] = h; }
+    if (p.residual == 1u) { outp[i] = h + res[i]; } else { outp[i] = h; }
 }
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {

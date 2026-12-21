@@ -14,6 +14,11 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Fixed
 
+- A convolution that adds its residual in the same kernel stores what the two steps store: the activation rounded
+  to the tensor's type, then the sum. NVIDIA's shader compiler left the first rounding out, so the stored value
+  depended on how it had built each kernel, and two kernels that compute the same convolution could differ in the
+  last bit. On NVIDIA cards with f16 tensors and the tensor cores off the frames change a little; with the tensor
+  cores on and with f32 tensors nothing changes.
 - `direct2`, the tensor-core conv that splits its K loop between two subgroups, is offered only where every subgroup
   is 32 lanes: the adapter's minimum and maximum subgroup sizes are both 32, as on an RTX 5070 Ti. It splits its 64
   threads by `lid / 32`, and a Radeon 890M reports subgroups of 32 to 64 lanes. There, with the tensor cores forced
