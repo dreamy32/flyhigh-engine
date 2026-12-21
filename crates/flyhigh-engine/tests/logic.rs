@@ -1,8 +1,8 @@
 use flyhigh_engine::gen_tex::{cadence_retime, Retime};
 use flyhigh_engine::gmhs::PairStats;
 use flyhigh_engine::{
-    cand_list, shader_f32, CAND_DIRECT, CAND_DIRECT2, CAND_TC, CAND_TILED, CAND_TILED16, CAND_TILED8, CAND_TILED88,
-    CAND_TILEDN8,
+    cand_fits_subgroups, cand_list, shader_f32, CAND_DIRECT, CAND_DIRECT2, CAND_TC, CAND_TILED, CAND_TILED16,
+    CAND_TILED8, CAND_TILED88, CAND_TILEDN8,
 };
 use std::collections::VecDeque;
 
@@ -57,6 +57,16 @@ fn tensor_core_candidates_need_the_feature_and_direct_needs_its_shape() {
     let direct = cand_list(true, 64, 60, 112, true);
     assert!(has(&direct, CAND_TC) && has(&direct, CAND_DIRECT) && has(&direct, CAND_DIRECT2));
     assert!(has(&tc, CAND_TILED), "the portable kernels stay in the race");
+}
+
+#[test]
+fn direct2_needs_subgroups_of_exactly_32_lanes() {
+    let direct = cand_list(true, 64, 60, 112, true);
+    assert!(direct.iter().all(|&c| cand_fits_subgroups(c, true)), "32-lane subgroups keep every candidate");
+    let wider: Vec<u8> = direct.iter().copied().filter(|&c| cand_fits_subgroups(c, false)).collect();
+    assert!(!has(&wider, CAND_DIRECT2), "direct2 splits its threads by lid / 32");
+    assert_eq!(wider.len() + 1, direct.len(), "only direct2 goes");
+    assert!(has(&wider, CAND_DIRECT) && has(&wider, CAND_TC));
 }
 
 fn pairs(spec: &[(f32, bool, bool)]) -> VecDeque<PairStats> {

@@ -3,6 +3,18 @@
 Notable changes to the engine, in the format of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions
 follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## [Unreleased]
+
+### Fixed
+
+- `direct2`, the tensor-core conv that splits its K loop between two subgroups, is offered only where every subgroup
+  is 32 lanes: the adapter's minimum and maximum subgroup sizes are both 32, as on an RTX 5070 Ti. It splits its 64
+  threads by `lid / 32`, and a Radeon 890M reports subgroups of 32 to 64 lanes. There, with the tensor cores forced
+  on (`FH_COOP_ANY=1`, Vulkan), the autotuner picked it for two shapes at 1920x1056 and at 1408x800, and the
+  in-betweens of three clips lost 0.15 to 4.3 dB of PSNR to the true frame against the portable kernels. A tune table
+  or cache naming it on such a GPU is left out like any kernel the device does not run. Nothing changes on the
+  portable kernels.
+
 ## [0.25.1] - 2026-12-20
 
 ### Added

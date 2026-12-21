@@ -550,6 +550,7 @@ impl Gpu {
             memory,
             name,
             coop: caps.coop,
+            sub32: info.subgroup_min_size == 32 && info.subgroup_max_size == 32,
             autotune: opts.autotune,
             tune: std::cell::RefCell::new(tune0),
             tune_file,

@@ -29,6 +29,9 @@ pub struct Gpu {
     pub ones: Rc<Buffer>,
     pub name: String,
     pub coop: bool,
+    // every subgroup is 32 lanes: the adapter's minimum and maximum subgroup sizes are both 32 (an RTX 5070 Ti; a
+    // Radeon 890M reports 32 to 64). See `cand_fits_subgroups`
+    pub sub32: bool,
     pub autotune: bool,
     pub tune: std::cell::RefCell<TuneTable>,
     pub tune_file: Option<std::path::PathBuf>,

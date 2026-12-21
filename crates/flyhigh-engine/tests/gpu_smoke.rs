@@ -1,6 +1,6 @@
 // on a device without shader-f16 the tests print why and pass, so a CI runner without a usable GPU stays green
-use flyhigh_engine::api::{Engine, Generator, Mode, Options};
-use flyhigh_engine::Blend;
+use flyhigh_engine::api::{default_internal, Engine, Generator, Mode, Options};
+use flyhigh_engine::{plan_dump, Blend, EngineOptions, NetOpts, SessionExt, TuneTable, CAND_DIRECT2};
 use std::path::PathBuf;
 
 const W: u32 = 256;
@@ -11,8 +11,12 @@ fn engine() -> Option<Engine> {
 }
 
 fn engine_in(model: &str) -> Option<Engine> {
+    engine_with(model, &EngineOptions::default())
+}
+
+fn engine_with(model: &str, opts: &EngineOptions) -> Option<Engine> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("models").join(model);
-    match Engine::load(&dir) {
+    match Engine::load_with(&dir, opts) {
         Ok(e) => Some(e),
         Err(e) if format!("{e:#}").contains("shader-f16") || format!("{e:#}").contains("adapter") => {
             eprintln!("skipped: {e:#}");
@@ -494,6 +498,47 @@ fn zero_input_channels_leave_a_tiled_conv_unchanged() {
         }
     }
     assert_eq!(runs, 104);
+}
+
+// `direct2` splits its 64 threads into two subgroups by `lid / 32`, so a plan runs it only where every subgroup is 32
+// lanes (an RTX 5070 Ti). Where a subgroup can be wider (a Radeon 890M with FH_COOP_ANY=1: 32 to 64 lanes) a tune
+// table naming it is not used, and the plan is the one without the table
+#[test]
+#[ignore]
+fn a_plan_runs_direct2_only_where_subgroups_are_32_lanes() {
+    // the tensor-core kernels are Vulkan's; the fixed routing, so the plan does not depend on timings
+    let opts = EngineOptions { backend: Some(wgpu::Backends::VULKAN), autotune: false, ..EngineOptions::default() };
+    let Some(e) = engine_with("", &opts) else { return };
+    if !e.gpu.coop {
+        eprintln!("skipped: {} has no tensor-core kernels", e.gpu.name);
+        return;
+    }
+    let (iw, ih) = default_internal(W, H);
+    let plan = |tune: Option<&TuneTable>| {
+        let mut s = SessionExt::new(&e.gpu, &e.blob, &e.ops, W, H, 1, iw, ih, tune, &NetOpts::new(&e.blob));
+        s.add_input(&e.gpu);
+        s.add_input(&e.gpu);
+        plan_dump(&s.pair_steps(&e.gpu, 0, 1))
+    };
+    let runs = |dump: &str, kernel: &str| dump.lines().filter(|l| l.split_whitespace().nth(1) == Some(kernel)).count();
+    let fixed = plan(None);
+    // the shapes the fixed routing gives `direct` are the ones `direct2` can take: (cin, cout, h, w, stride) of P
+    let mut table = TuneTable::new();
+    for line in fixed.lines().filter(|l| l.split_whitespace().nth(1) == Some("fdirect32")) {
+        let words = line.rsplit(']').next().unwrap().split_whitespace();
+        let p: Vec<u32> = words.map(|w| u32::from_str_radix(w, 16).unwrap()).collect();
+        table.insert((p[0], p[9], p[1], p[2], p[5]), CAND_DIRECT2);
+    }
+    assert!(!table.is_empty(), "the fixed tensor-core plan has direct convs:\n{fixed}");
+    let tuned = plan(Some(&table));
+    let direct2 = runs(&tuned, "fdirect32k2");
+    eprintln!("{}: 32-lane subgroups {}, {} shapes, {direct2} direct2 steps", e.gpu.name, e.gpu.sub32, table.len());
+    if e.gpu.sub32 {
+        assert_eq!(direct2, runs(&fixed, "fdirect32"), "the table's direct2 takes direct's steps:\n{tuned}");
+    } else {
+        assert_eq!(direct2, 0, "direct2 is not offered:\n{tuned}");
+        assert_eq!(tuned, fixed, "the plan of the fixed routing");
+    }
 }
 
 // a coarse cascade level can have a plane of an odd size, or of one not a multiple of 4 (1440 x 1080 and 2560 x 1080

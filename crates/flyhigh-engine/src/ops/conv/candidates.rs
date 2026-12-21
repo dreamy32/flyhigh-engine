@@ -34,6 +34,12 @@ pub fn wino_list(stride: u32) -> Vec<u8> {
         vec![]
     }
 }
+/// Whether a GPU's subgroups let it run `cand`. `direct2` splits its 64 threads into two subgroups by `lid / 32`, so
+/// it is offered only where every subgroup is 32 lanes (`sub32`). On a Radeon 890M, whose subgroups are 32 to 64
+/// lanes, the middles of two clips in three lost 2 to 4 dB of PSNR with it.
+pub fn cand_fits_subgroups(cand: u8, sub32: bool) -> bool {
+    sub32 || cand & 15 != CAND_DIRECT2
+}
 // FH_TRY_ALL=1 adds direct64 and tiledm32, which the default candidates beat, and tiled8p where there are tensor
 // cores (it wins on GPUs without them: Pascal)
 pub fn cand_list(coop: bool, cout: u32, hout: u32, wout: u32, direct_ok: bool) -> Vec<u8> {
