@@ -1,8 +1,8 @@
 use flyhigh_engine::gen_tex::{cadence_retime, Retime};
 use flyhigh_engine::gmhs::PairStats;
 use flyhigh_engine::{
-    cand_list, shader_f32, CAND_DIRECT, CAND_DIRECT2, CAND_TC, CAND_TILED, CAND_TILED16, CAND_TILED8, CAND_TILED88,
-    CAND_TILEDN8,
+    cand_list, patch_list, shader_f32, CAND_DIRECT, CAND_DIRECT2, CAND_PATCH, CAND_TC, CAND_TILED, CAND_TILED16,
+    CAND_TILED8, CAND_TILED88, CAND_TILEDN8,
 };
 use std::collections::VecDeque;
 
@@ -57,6 +57,13 @@ fn tensor_core_candidates_need_the_feature_and_direct_needs_its_shape() {
     let direct = cand_list(true, 64, 60, 112, true);
     assert!(has(&direct, CAND_TC) && has(&direct, CAND_DIRECT) && has(&direct, CAND_DIRECT2));
     assert!(has(&tc, CAND_TILED), "the portable kernels stay in the race");
+}
+
+#[test]
+fn the_patch_kernel_is_a_candidate_at_stride_1_only_and_unsplit() {
+    assert_eq!(patch_list(1), [CAND_PATCH | 1 << 4]);
+    assert!(patch_list(2).is_empty());
+    assert!(!has(&cand_list(false, 64, 60, 108, false), CAND_PATCH), "its own list, like Winograd's");
 }
 
 fn pairs(spec: &[(f32, bool, bool)]) -> VecDeque<PairStats> {

@@ -41,8 +41,8 @@ pub use net::session::Session as PlanSession;
 pub use net::session_ext::SessionExt;
 pub use ops::conv::autotune::{autotune, ConvOp, ConvShape, TuneRequest};
 pub use ops::conv::candidates::{
-    cand_list, cand_name, wino_list, CAND_DIRECT, CAND_DIRECT2, CAND_DIRECT64, CAND_NAMES, CAND_PATCH, CAND_TC,
-    CAND_TILED, CAND_TILED16, CAND_TILED8, CAND_TILED88, CAND_TILED8P, CAND_TILEDM32, CAND_TILEDN8, CAND_WINO,
+    cand_list, cand_name, patch_list, wino_list, CAND_DIRECT, CAND_DIRECT2, CAND_DIRECT64, CAND_NAMES, CAND_PATCH,
+    CAND_TC, CAND_TILED, CAND_TILED16, CAND_TILED8, CAND_TILED88, CAND_TILED8P, CAND_TILEDM32, CAND_TILEDN8, CAND_WINO,
     CAND_WINO64,
 };
 pub use ops::conv::kernels::{ConvArgs, TiledOpts};

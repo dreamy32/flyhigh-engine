@@ -35,14 +35,21 @@ pub fn wino_list(stride: u32) -> Vec<u8> {
         vec![]
     }
 }
+/// The patch candidate for a conv: stride 1, unsplit. At stride 2 the row strip was the faster one on every GPU timed,
+/// and the split variants won only narrow convs that weigh nothing in a frame.
+pub fn patch_list(stride: u32) -> Vec<u8> {
+    if stride == 1 {
+        vec![CAND_PATCH | 1 << 4]
+    } else {
+        vec![]
+    }
+}
 // FH_TRY_ALL=1 adds direct64 and tiledm32, which the default candidates beat, and tiled8p where there are tensor
 // cores (it wins on GPUs without them: Pascal)
 pub fn cand_list(coop: bool, cout: u32, hout: u32, wout: u32, direct_ok: bool) -> Vec<u8> {
     let try_all = std::env::var_os("FH_TRY_ALL").is_some() || std::env::var_os("FH_TRY_DIRECT64").is_some();
     let mut cands: Vec<u8> = vec![CAND_DIRECT, CAND_DIRECT2, CAND_DIRECT64, CAND_TC];
-    for k in
-        [CAND_TILED, CAND_TILED8, CAND_TILED16, CAND_TILEDN8, CAND_TILED88, CAND_TILEDM32, CAND_TILED8P, CAND_PATCH]
-    {
+    for k in [CAND_TILED, CAND_TILED8, CAND_TILED16, CAND_TILEDN8, CAND_TILED88, CAND_TILEDM32, CAND_TILED8P] {
         cands.push(k);
         let (tm, tn) = if cout <= 32 {
             (
