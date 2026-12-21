@@ -19,6 +19,13 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
   within 1%.
   `FH_PATCH=1 flyhigh-dev microbench` times it against `tiled`. The fixed routing (`FH_NO_AUTOTUNE=1`) is unchanged.
 
+### Changed
+
+- The Winograd 3x3 convolutions keep their transformed input tiles in f16 on the f16 path (they were f32), halving
+  the traffic of the transform's largest buffer; the arithmetic is still f32 and the f32 path is unchanged. With
+  FlyHighFG2's precise motion at 1920x1056 on an RTX 5070 Ti, the pair stage and the t-network are 7 to 8% faster;
+  on three 60 fps clips the mean PSNR of the generated middle frames moves by less than 0.005 dB.
+
 ## [0.25.1] - 2026-12-20
 
 ### Added
