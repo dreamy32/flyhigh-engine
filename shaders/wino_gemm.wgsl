@@ -1,9 +1,10 @@
 enable f16;
 // Winograd batched GEMM, one batch per transform point xi (workgroup z): M[xi][co][tile] = sum_ci V[xi][ci][tile] *
-// U[xi][ci][co]. Unlike the tiled convs nothing is gathered: A and B are plain rows. 8 tiles x 4 channels a thread;
+// U[xi][ci][co]. Unlike the tiled convs nothing is gathered: A and B are plain rows. V comes in the tensor type
+// (f16 on the f16 path) and is widened as it goes to workgroup memory: the products and sums are f32. 8 tiles x 4 channels a thread;
 // the host derives the 64-tile variant by rewriting the TX line below (gpu/pipeline.rs)
 struct P { cinp: u32, n: u32, np: u32, tiles_p: u32, zskip: u32, _a: u32, _b: u32, _c: u32 };
-@group(0) @binding(0) var<storage, read> V: array<vec4<f32>>;
+@group(0) @binding(0) var<storage, read> V: array<vec4<f16>>;
 @group(0) @binding(1) var<storage, read> U: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> M: array<vec4<f32>>;
 @group(0) @binding(3) var<uniform> p: P;
@@ -33,7 +34,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
         if (kb / KS >= zt0 && kb / KS < zt1) { continue; }
         for (var e: u32 = lid.x; e < KS * AW; e = e + TX * TY) {
             let kk = e / AW;
-            As[e] = V[vbase + (kb + kk) * tq + (m0 >> 2u) + e - kk * AW];
+            As[e] = vec4<f32>(V[vbase + (kb + kk) * tq + (m0 >> 2u) + e - kk * AW]);
         }
         for (var e: u32 = lid.x; e < KS * BW; e = e + TX * TY) {
             let kk = e / BW;
