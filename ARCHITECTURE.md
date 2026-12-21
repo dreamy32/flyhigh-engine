@@ -607,7 +607,7 @@ Convs are 3x3 implicit GEMMs, f16 in and out, f32 accumulation, bias + PReLU (+ 
   `tiled8` (8x4), `tiled88` (8x8), without tensor cores `tiled8p` (`tiled8` with the next K step loaded ahead), and
   `patch` (`tiled`'s tile over a 16x4 output patch, 16x8 for 32 channels or fewer: the input patch with its border is
   staged once per 4 input channels and the 9 taps read it from workgroup memory, where `tiled` gathers each tap from
-  the tensor; the same sums in the same order, so bit-equal to `tiled`), each optionally split along K
+  the tensor; the same terms summed in the same order as `tiled`), each optionally split along K
   (`splitk_reduce`) when a layer has too few output tiles to fill the GPU;
 - Winograd F(4x4,3x3) for stride 1, also portable: `wino4_in` transforms 6x6 input patches, `wino_gemm` (128-tile
   blocks) or `wino_gemm64` multiplies once per transform point against weights transformed at build, `wino4_out`

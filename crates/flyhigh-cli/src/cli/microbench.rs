@@ -188,7 +188,7 @@ fn width_sweep(gpu: &Gpu) {
 }
 
 // the patch kernels (TiledOpts variant 5: 16x4 outputs, 16x8 at cout <= 32; 6: 8x8) against the row-strip tiled kernel
-// of the same tile, on the portable convs of FlyHighFG2 / FG2s: GPU ms per conv, and whether the outputs are bit-equal
+// of the same tile, on the portable convs of FlyHighFG2 / FG2s: GPU ms per conv, and how many output values differ
 fn patch_bench(gpu: &Gpu) {
     let rep = |steps: &[Step], n: usize| -> Vec<Step> {
         (0..n).flat_map(|_| steps.iter().map(flyhigh_engine::clone_step)).collect()
@@ -196,7 +196,7 @@ fn patch_bench(gpu: &Gpu) {
     let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
     println!("\n-- patch microbench: row strip (tiled) vs output patch, GPU ms per conv, best of 60 x N --");
     println!(
-        "  {:<26} {:>5} {:>8} {:>8} {:>8} {:>7}  bit-equal",
+        "  {:<26} {:>5} {:>8} {:>8} {:>8} {:>7}  same bits",
         "conv", "split", "tiled", "patch", "patch8", "best/t"
     );
     for (cin, cout, h, w, stride, zero) in [

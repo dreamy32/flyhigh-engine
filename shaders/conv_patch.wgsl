@@ -2,8 +2,9 @@ enable f16;
 // conv_tiled.wgsl over a patch of outputs (16x4, 8x8) instead of a 64-pixel row strip: the input patch and its border
 // are staged once per CC input channels (IH x IW values a channel) and every tap reads it from shared memory, where
 // the row strip gathers each (ci, tap) column from the tensor. Same bindings, B layout, split-K and epilogue; each
-// output sums the same K = ci * 9 + tap terms in the same order with the same fma, so the result is bit-equal to
-// tconv's.
+// output sums the same K = ci * 9 + tap terms in the same order with the same fma. The result is bit-equal to tconv's
+// on an RTX 5070 Ti (Vulkan, D3D12) and on a Radeon 890M under D3D12; on the 890M under Vulkan a few values are a
+// rounding step off (6 of the 1.6 million the GPU test compares).
 // The host derives the variants by rewriting the TX/TY/PW/PH and S lines below (gpu/pipeline.rs); at most 14 KiB of
 // shared (WebGPU default 16).
 struct P { cin: u32, h: u32, w: u32, hout: u32, wout: u32, stride: u32, pad: u32, k: u32, kp: u32, n: u32, np: u32, m: u32, cinp: u32, ksplit: u32, residual: u32, zskip: u32 };
@@ -41,6 +42,11 @@ fn taps3(xq: u32, bq: u32, ty: u32, on: vec3<bool>) {
     if (on.x) { step4(a0, Bs[bq + ty]); }
     if (on.y) { step4(a1, Bs[bq + TY + ty]); }
     if (on.z) { step4(a2, Bs[bq + 2u * TY + ty]); }
+}
+// the input at column xi of the row that starts at rb; 0 outside the row or past the patch (`ok`)
+fn ld(rb: u32, xi: i32, ok: bool) -> f32 {
+    if (!ok || xi < 0 || xi >= i32(p.w)) { return 0.0; }
+    return f32(inp[rb + u32(xi)]);
 }
 fn step4(a: vec4<f32>, b: vec4<f32>) {
     acc[0] = fma(a, vec4<f32>(b.x), acc[0]);
@@ -106,11 +112,10 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
             let yi = iy0 + i32(yy); let ci = ci0 + cl;
             var v = vec4<f32>(0.0);
             if (ci < p.cin && yi >= 0 && yi < i32(p.h)) {
-                let rb = (ci * p.h + u32(yi)) * p.w;
-                for (var j: u32 = 0u; j < 4u; j = j + 1u) {
-                    let xi = ix0 + i32(xx + j);
-                    if (xx + j < IW && xi >= 0 && xi < i32(p.w)) { v[j] = f32(inp[rb + u32(xi)]); }
-                }
+                let rb = (ci * p.h + u32(yi)) * p.w; let xi = ix0 + i32(xx);
+                // component by component as tconv's gather4: FXC cannot write a vector element chosen by a loop
+                v = vec4<f32>(ld(rb, xi, xx < IW), ld(rb, xi + 1, xx + 1u < IW),
+                              ld(rb, xi + 2, xx + 2u < IW), ld(rb, xi + 3, xx + 3u < IW));
             }
             Xs[e] = v;
         }

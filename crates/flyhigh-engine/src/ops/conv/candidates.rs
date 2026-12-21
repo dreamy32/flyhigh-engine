@@ -14,7 +14,7 @@ pub const CAND_TILED8P: u8 = 9; // tiled8 with register prefetch of the next K-s
 pub const CAND_DIRECT2: u8 = 10; // direct with the K loop split between two subgroups (fdirect32k2)
 pub const CAND_WINO: u8 = 11; // Winograd F(4x4,3x3), stride 1: transforms + batched FMA GEMM, 128-tile blocks
 pub const CAND_WINO64: u8 = 12; // the same with 64-tile GEMM blocks (more workgroups for small frames)
-pub const CAND_PATCH: u8 = 13; // tiled over 16x4 / 16x8 output patches: the input patch staged once, bit-equal to tiled
+pub const CAND_PATCH: u8 = 13; // tiled over 16x4 / 16x8 output patches: the input patch staged once, tiled's sum order
 pub const CAND_NAMES: [&str; 14] = [
     "direct", "tc", "tiled", "tiled8", "direct64", "tiled16", "tiledn8", "tiled88", "tiledm32", "tiled8p", "direct2",
     "wino", "wino64", "patch",
