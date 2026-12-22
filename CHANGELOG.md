@@ -13,6 +13,13 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
   listed in `gpu/pipeline.rs` (`tex_down_sep`, `gmatch`, `keep_static_change_pin`, `photo_stats`, the tiled, patch and
   Winograd GEMM convs); the output is bit-identical. Vulkan zeroes natively and does not change; the browser always
   zeroes.
+- The kernels whose loops are all counted `for` loops are compiled without naga's loop guard (`force_loop_bounding`),
+  the counter that ends a loop that would never end. 29 kernels keep it: the 18 with a loop of any other form, and 11
+  whose sums a compiler rounds differently without it (both lists are in `gpu/pipeline.rs`, with a test that holds
+  the first to the kernels' sources). The GPU time for 30 -> 120 fps drops by 5% on an RTX 5070 Ti under Vulkan, and
+  by 4 to 5% on a Radeon 890M under Vulkan at 1920x1056 and 1408x800 (856x480 and D3D12 there stay within the noise).
+  The output is bit-identical on both, under Vulkan and D3D12, and on an RTX 4090 under Vulkan. `make_pipe` keeps the
+  guard for a source of the caller's, and the browser compiles the WGSL itself.
 
 ## [0.26.0] - 2026-12-21
 
