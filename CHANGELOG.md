@@ -7,6 +7,12 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Changed
 
+- DX12: the kernels that fill their workgroup memory themselves no longer get wgpu's zero fill of it first
+  (`zero_initialize_workgroup_memory`). wgpu's HLSL writes those zeros from one invocation of each workgroup while the
+  others wait, which was about three quarters of `tex_down_sep`'s time at 1080p on a Radeon 890M. The 20 kernels are
+  listed in `gpu/pipeline.rs` (`tex_down_sep`, `gmatch`, `keep_static_change_pin`, `photo_stats`, the tiled, patch and
+  Winograd GEMM convs); the output is bit-identical. Vulkan zeroes natively and does not change; the browser always
+  zeroes.
 - The kernels whose loops are all counted `for` loops are compiled without naga's loop guard (`force_loop_bounding`),
   the counter that ends a loop that would never end. 26 kernels keep it: the 18 with a loop of any other form, and 8
   whose sums a compiler rounds differently without it (both lists are in `gpu/pipeline.rs`, with a test that holds

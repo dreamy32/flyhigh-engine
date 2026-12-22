@@ -143,6 +143,36 @@ const BITS_NEED_THE_GUARD: &[&str] = &[
     "photo_stats",
 ];
 
+/// Kernels that write every element of their workgroup memory before any invocation reads it, so the zero fill wgpu
+/// gives that memory before each workgroup runs is dead work. On DX12 wgpu writes those zeros from one invocation
+/// while the rest of the workgroup waits: about three quarters of `tex_down_sep`'s time at 1080p on a Radeon 890M.
+/// Vulkan drivers zero it natively at no measured cost, and a browser's WebGPU always zeroes. A kernel goes here only
+/// once its source shows the property: one that counts on the zeros (`classify_exact`, `classify_move`) would read
+/// stale memory. The tiled, patch and Winograd convs restage all of `As` / `Xs` / `Bs` for every K tile, whatever
+/// their tile size.
+const FILLS_ITS_WORKGROUP_MEMORY: &[&str] = &[
+    "tex_down_sep",
+    "keep_static_change_pin",
+    "gmatch",
+    "photo_stats",
+    "tconv",
+    "tconv8",
+    "tconv88",
+    "tconv8p",
+    "tconv32",
+    "tconv16",
+    "tconvn8",
+    "tconvm32",
+    "tconvp",
+    "tconvps2",
+    "tconvp8",
+    "tconvp8s2",
+    "tconvp32",
+    "tconvp32s2",
+    "wino_gemm",
+    "wino_gemm64",
+];
+
 /// Compile one compute pipeline from WGSL; `f32` = the device runs the f32 path, so the f16 source is rewritten first.
 pub fn make_pipe(device: &wgpu::Device, f32: bool, label: &str, src: &str, ep: &str) -> wgpu::ComputePipeline {
     pipe(device, f32, label, src, ep, true)
@@ -168,7 +198,10 @@ fn pipe(device: &wgpu::Device, f32: bool, label: &str, src: &str, ep: &str, loop
         layout: None,
         module: &m,
         entry_point: Some(ep),
-        compilation_options: Default::default(),
+        compilation_options: wgpu::PipelineCompilationOptions {
+            zero_initialize_workgroup_memory: !FILLS_ITS_WORKGROUP_MEMORY.contains(&label),
+            ..Default::default()
+        },
         cache: None,
     })
 }
@@ -679,6 +712,15 @@ mod tests {
             assert_eq!(super::kernel_name(k), Some(*k));
         }
         assert!(super::BITS_NEED_THE_GUARD.iter().all(|k| !super::LOOPS_NEED_THE_GUARD.contains(k)));
+    }
+
+    #[test]
+    fn a_kernel_spared_the_zero_fill_is_a_kernel_with_workgroup_memory() {
+        for k in super::FILLS_ITS_WORKGROUP_MEMORY {
+            assert_eq!(super::kernel_name(k), Some(*k));
+            let (src, _) = super::kernel_source(k).unwrap();
+            assert!(src.contains("var<workgroup>"), "{k} has no workgroup memory");
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
