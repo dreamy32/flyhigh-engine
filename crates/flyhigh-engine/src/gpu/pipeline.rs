@@ -131,7 +131,8 @@ const LOOPS_NEED_THE_GUARD: &[&str] = &[
 /// Kernels with counted loops that keep the guard all the same: without it a compiler rounds their sums differently
 /// and the output changes in its low bits (`gmatch` on DX12 on an RTX 5070 Ti; `tex_down_sep`, `fine_a` and
 /// `contrail_feats` on Vulkan and `contrail_feats`, `anchor_edges`, `convex`, `keep_static_change_pin` and
-/// `photo_stats` on DX12 on a Radeon 890M). Every other kernel gives the same bits either way on both.
+/// `photo_stats` on DX12 on a Radeon 890M; `near_d`, `warp_cells` and `anchor_spread` on Vulkan on an RTX 4090).
+/// Every other kernel gives the same bits either way on all three.
 const BITS_NEED_THE_GUARD: &[&str] = &[
     "gmatch",
     "tex_down_sep",
@@ -141,6 +142,9 @@ const BITS_NEED_THE_GUARD: &[&str] = &[
     "convex",
     "keep_static_change_pin",
     "photo_stats",
+    "near_d",
+    "warp_cells",
+    "anchor_spread",
 ];
 
 /// Kernels that write every element of their workgroup memory before any invocation reads it, so the zero fill wgpu
