@@ -543,7 +543,9 @@ fn a_plan_runs_direct2_only_where_subgroups_are_32_lanes() {
 
 // the staged tensor-core convs (`conv_staged_mx.wgsl`, `conv_staged_mw.wgsl`) against the reference conv: widths of a
 // multiple of 16 (mx) and others (mw), planes that are not a multiple of 8 px or hold fewer than 32 (mx, copied
-// element by element), heights the 4-row tile does not divide, partial 16-channel chunks, one and two 64-channel tiles
+// element by element), heights the 4-row tile does not divide, partial 16-channel chunks, one and two 64-channel tiles,
+// and small frames one or two tiles wide (16x12, 32x24, 4x3, 8x6), where every patch touches the border and, in
+// mw, every matrix window runs into another row or channel
 #[test]
 #[ignore]
 fn staged_convs_match_the_reference_conv() {
@@ -569,11 +571,17 @@ fn staged_convs_match_the_reference_conv() {
         (12, 7, 24, 16, "staged_mx"),
         (64, 64, 21, 37, "staged_mx"),
         (17, 32, 4, 4, "staged_mx"),
+        (72, 72, 12, 16, "staged_mx"),
+        (279, 96, 12, 16, "staged_mx"),
+        (155, 48, 24, 32, "staged_mx"),
+        (32, 32, 3, 4, "staged_mx"),
         (64, 64, 25, 40, "staged_mw"),
         (163, 70, 26, 44, "staged_mw"),
         (163, 64, 62, 108, "staged_mw"),
         (12, 7, 24, 37, "staged_mw"),
         (17, 32, 8, 4, "staged_mw"),
+        (64, 64, 6, 8, "staged_mw"),
+        (189, 96, 6, 8, "staged_mw"),
     ] {
         let x = Tensor { buf: gpu.buf(&noise(cin * h * w, 7919)), c: cin, h, w, c0: 0, scale: 1.0 };
         let wf: Vec<f32> = noise(cout * cin * 9, 104729).iter().map(|v| v * 0.1).collect();
