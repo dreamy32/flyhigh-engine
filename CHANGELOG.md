@@ -5,6 +5,20 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+### Added
+
+- `staged`, an autotune candidate for the stride-1 convs on tensor cores, at any width and height: each 16x4 output
+  patch copies its input patch with its border into workgroup memory, 16 channels at a time and by matrix loads and
+  stores where the alignment allows, and multiplies the 9 taps from there, without `direct`'s pre-shift pass.
+  One conv alone, `flyhigh-dev microbench` under Vulkan, 2026-12-21, on an RTX 5070 Ti: 64->64 at 240x132 takes
+  0.053 ms (Winograd 0.064, `direct` 0.101) and 163->64 0.124 ms (0.158, 0.226); at 120x66 and below Winograd stays
+  ahead. On a Radeon 890M (Vulkan), with the tensor cores forced on (`FH_COOP_ANY=1`), the autotuner takes it for 13
+  of the 23 conv shapes of FlyHighFG2's precise motion at 1920x1056, and the GPU time for 30 -> 120 fps drops by 25%
+  at 1920x1056, 22% at 1408x800 and about 5% at 856x480 against main in the same class. The output is within f16 rounding
+  of the reference conv.
+  `FH_NO_STAGED=1` leaves it out; `FH_STAGED=1 flyhigh-dev microbench` times it against the other kernels. A shape
+  already in a tune cache keeps its kernel. The fixed routing (`FH_NO_AUTOTUNE=1`) is unchanged.
+
 ### Changed
 
 - DX12: the kernels that fill their workgroup memory themselves no longer get wgpu's zero fill of it first

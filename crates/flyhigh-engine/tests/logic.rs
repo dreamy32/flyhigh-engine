@@ -1,8 +1,8 @@
 use flyhigh_engine::gen_tex::{cadence_retime, Retime};
 use flyhigh_engine::gmhs::PairStats;
 use flyhigh_engine::{
-    cand_fits_subgroups, cand_list, patch_list, shader_f32, CAND_DIRECT, CAND_DIRECT2, CAND_PATCH, CAND_TC, CAND_TILED,
-    CAND_TILED16, CAND_TILED8, CAND_TILED88, CAND_TILEDN8,
+    cand_fits_subgroups, cand_list, patch_list, shader_f32, staged_list, CAND_DIRECT, CAND_DIRECT2, CAND_PATCH,
+    CAND_STAGED, CAND_TC, CAND_TILED, CAND_TILED16, CAND_TILED8, CAND_TILED88, CAND_TILEDN8,
 };
 use std::collections::VecDeque;
 
@@ -64,6 +64,13 @@ fn the_patch_kernel_is_a_candidate_at_stride_1_only_and_unsplit() {
     assert_eq!(patch_list(1), [CAND_PATCH | 1 << 4]);
     assert!(patch_list(2).is_empty());
     assert!(!has(&cand_list(false, 64, 60, 108, false), CAND_PATCH), "its own list, like Winograd's");
+}
+
+#[test]
+fn the_staged_kernel_is_a_candidate_on_tensor_cores_at_stride_1_only() {
+    assert_eq!(staged_list(true, 1), [CAND_STAGED]);
+    assert!(staged_list(true, 2).is_empty());
+    assert!(staged_list(false, 1).is_empty(), "no tensor-core kernels without the feature");
 }
 
 #[test]

@@ -254,8 +254,70 @@ fn patch_bench(gpu: &Gpu) {
     }
 }
 
+// the staged tensor-core conv (`conv_staged_mx` / `conv_staged_mw`) against the other kernels of the class on convs of
+// FlyHighFG2: GPU ms per conv, how far its output is from the reference conv, and its ablations (mode bits: 1 skip the
+// patch copy, 2 A and B from one fixed place, 4 skip the multiplies)
+fn staged_bench(gpu: &Gpu) {
+    println!("\n-- staged microbench: tensor-core convs at stride 1, GPU ms per conv, best of 60 x N --");
+    println!(
+        "  {:<20} {:>8} {:>8} {:>8} {:>8} {:>9} | {:>8} {:>8} {:>8}",
+        "conv", "tc", "direct", "wino", "staged", "max|d|", "no copy", "fixed AB", "no mul"
+    );
+    for (cin, cout, h, w) in [
+        (64u32, 64u32, 132u32, 240u32),
+        (163, 64, 132, 240),
+        (64, 64, 66, 120),
+        (163, 64, 60, 108),
+        (163, 64, 62, 108),
+        (64, 64, 50, 88),
+    ] {
+        let xin: Vec<f32> = (0..(cin * h * w)).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+        let x = Tensor { buf: gpu.buf(&xin), c: cin, h, w, c0: 0, scale: 1.0 };
+        let wf: Vec<f32> =
+            (0..(cout * cin * 9)).map(|i| (((i * 104729) % 1000) as f32 / 1000.0 - 0.5) * 0.05).collect();
+        let raw = gpu.buf(&wf);
+        let bias = gpu.buf(&vec![0.01f32; cout as usize]);
+        let slope = gpu.buf(&vec![0.2f32; cout as usize]);
+        let (bb, kp, np) = gpu.buildb(&wf, cin, cout);
+        let a = ConvArgs { x: &x, weights: &bb, bias: &bias, slope: &slope, cin, cout, kp, np, cinp: 0, stride: 1 };
+        let (bt, kp, np, cinp) = gpu.buildb_tap(&wf, cin, cout);
+        let tap = ConvArgs { weights: &bt, kp, np, cinp, ..a };
+        let (u, cinp, np) = gpu.buildu_wino(&wf, cin, cout);
+        let wino = ConvArgs { weights: &u, kp: 0, np, cinp, ..a };
+        const N: usize = 20;
+        let ms = |steps: &[Step]| {
+            let plan: Vec<Step> = (0..N).flat_map(|_| steps.iter().map(flyhigh_engine::clone_step)).collect();
+            gpu.gpu_time_ms(&plan) / N as f64
+        };
+        let read = |(o, s): &OpOutput| {
+            gpu.replay(s);
+            gpu.wait();
+            gpu.readback(&o.buf, o.n())
+        };
+        let staged = gpu.conv_staged(&tap, 0);
+        let want = read(&gpu.conv(&ConvArgs { weights: &raw, ..a }, 1));
+        let maxd = read(&staged).iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        println!(
+            "  {:<20} {:>8.4} {:>8.4} {:>8.4} {:>8.4} {:>9.1e} | {:>8.4} {:>8.4} {:>8.4}",
+            format!("{cin}->{cout} @{w}x{h}"),
+            ms(&gpu.conv_tc(&a).1),
+            if w % 16 == 0 { ms(&gpu.conv_direct(&tap).1) } else { f64::NAN },
+            ms(&gpu.conv_wino(&wino, false, (0, 0), None).1),
+            ms(&staged.1),
+            maxd,
+            ms(&gpu.conv_staged(&tap, 1).1),
+            ms(&gpu.conv_staged(&tap, 2).1),
+            ms(&gpu.conv_staged(&tap, 4).1),
+        );
+    }
+}
+
 pub fn run() -> Result<()> {
     let gpu = Gpu::new()?;
+    if gpu.coop && std::env::var_os("FH_STAGED").is_some() {
+        staged_bench(&gpu);
+        return Ok(());
+    }
     if std::env::var_os("FH_PATCH").is_some() {
         patch_bench(&gpu);
         return Ok(());

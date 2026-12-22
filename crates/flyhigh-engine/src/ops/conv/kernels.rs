@@ -406,6 +406,32 @@ impl Gpu {
         );
         (Tensor { buf: out, c: c.cout, h, w, c0: 0, scale: 1.0 }, vec![s0, s1])
     }
+    /// Stride-1 tensor-core conv with no xshift pass (the autotune's `staged`): each 32-invocation workgroup copies
+    /// its zero-bordered input patch channel-last into workgroup memory, 16 channels at a time, with matrix loads and
+    /// stores where the alignment allows (element by element elsewhere), and multiplies from there; 16 x 4 px x 64 ch
+    /// per workgroup, any width and height; the tap-major weights of `buildb_tap`. Widths of a multiple of 16 run
+    /// `staged_mx` (one 16-px window per patch row); other widths whose channel plane is a multiple of 8 px run
+    /// `staged_mw` (two windows per row, aligned per row), which is slower where `staged_mx` copies every tile by
+    /// matrix ops; the rest run `staged_mx`, element by element. `mode`: the microbench's ablation mask (1 skip the
+    /// patch copy, 2 load A and B from one fixed place, 4 skip the multiplies; 0 = the real kernel), carried in the
+    /// `ksplit` slot of the parameters.
+    pub fn conv_staged(&self, c: &ConvArgs, mode: u32) -> OpOutput {
+        let x = c.x;
+        debug_assert!(c.stride == 1 && c.np.is_multiple_of(64) && c.cinp.is_multiple_of(16));
+        let (h, w) = (x.h, x.w);
+        // a `staged_mw` window may run up to 30 px into the next channel, which a smaller plane does not hold
+        let mw = !w.is_multiple_of(16) && (h * w).is_multiple_of(8) && h * w >= 32;
+        let out = self.alloc((c.cout * h * w) as usize);
+        let ip = self.gemm_params(c, h, w, mode, 0);
+        let s = self.compute_step(
+            if mw { "staged_mw" } else { "staged_mx" },
+            &[&x.buf, c.weights, &self.zero, c.bias, c.slope],
+            bytemuck::bytes_of(&ip),
+            &out,
+            (w.div_ceil(16), h.div_ceil(4), c.np / 64),
+        );
+        (Tensor { buf: out, c: c.cout, h, w, c0: 0, scale: 1.0 }, vec![s])
+    }
     /// 64-pixel register-blocked direct kernel (16 accumulators); a partial last tile is allowed (m % 64 != 0).
     pub fn conv_direct64(&self, c: &ConvArgs) -> OpOutput {
         let x = c.x;

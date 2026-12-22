@@ -3,9 +3,10 @@
 use crate::gpu::memory::Buffer;
 use crate::model::graph::count_uses;
 use crate::{
-    build, cand_fits_subgroups, cand_list, cand_name, patch_list, wino_list, Blob, BuildCtx, ConvArgs, Gpu, OpOutput,
-    Tensor, TiledOpts, TuneTable, CAND_DIRECT, CAND_DIRECT2, CAND_DIRECT64, CAND_PATCH, CAND_TC, CAND_TILED,
-    CAND_TILED16, CAND_TILED8, CAND_TILED88, CAND_TILED8P, CAND_TILEDM32, CAND_TILEDN8, CAND_WINO, CAND_WINO64,
+    build, cand_fits_subgroups, cand_list, cand_name, patch_list, staged_list, wino_list, Blob, BuildCtx, ConvArgs,
+    Gpu, OpOutput, Tensor, TiledOpts, TuneTable, CAND_DIRECT, CAND_DIRECT2, CAND_DIRECT64, CAND_PATCH, CAND_STAGED,
+    CAND_TC, CAND_TILED, CAND_TILED16, CAND_TILED8, CAND_TILED88, CAND_TILED8P, CAND_TILEDM32, CAND_TILEDN8, CAND_WINO,
+    CAND_WINO64,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -39,7 +40,7 @@ impl<'a> BuildCtx<'a> {
             let args = ConvArgs { x, weights: &ub, bias, slope, cin, cout, kp: 0, np, cinp, stride };
             return g.conv_wino(&args, kid == CAND_WINO64, zero, res);
         }
-        if matches!(kid, CAND_DIRECT | CAND_DIRECT2 | CAND_DIRECT64 | CAND_TC) {
+        if matches!(kid, CAND_DIRECT | CAND_DIRECT2 | CAND_DIRECT64 | CAND_STAGED | CAND_TC) {
             let (y, mut steps) = match kid {
                 CAND_DIRECT => {
                     let (bb, kp, np, cinp) = self.bbuf_tap(wname, cin, cout);
@@ -52,6 +53,10 @@ impl<'a> BuildCtx<'a> {
                 CAND_DIRECT64 => {
                     let (bb, kp, np, cinp) = self.bbuf_tap(wname, cin, cout);
                     g.conv_direct64(&ConvArgs { x, weights: &bb, bias, slope, cin, cout, kp, np, cinp, stride })
+                }
+                CAND_STAGED => {
+                    let (bb, kp, np, cinp) = self.bbuf_tap(wname, cin, cout);
+                    g.conv_staged(&ConvArgs { x, weights: &bb, bias, slope, cin, cout, kp, np, cinp, stride }, 0)
                 }
                 _ => {
                     let (bb, kp, np) = self.bbuf(wname, cin, cout);
@@ -114,6 +119,7 @@ impl<'a> BuildCtx<'a> {
             .filter(|&c| cand_fits_subgroups(c, g.sub32))
             .chain(wino_list(stride))
             .chain(patch_list(stride))
+            .chain(staged_list(g.coop, stride))
             .collect();
         // a host's table or a damaged cache file can name a kernel this device lacks or its switches leave out
         let cand = if let Some(&c) = self.tune.get(&key).filter(|c| cands.contains(c)) {
@@ -270,7 +276,8 @@ pub async fn autotune(gpu: &Gpu, blob: &Blob, ops: &[Value], req: &TuneRequest) 
             .into_iter()
             .filter(|&c| cand_fits_subgroups(c, gpu.sub32))
             .chain(wino_list(s.stride))
-            .chain(patch_list(s.stride));
+            .chain(patch_list(s.stride))
+            .chain(staged_list(gpu.coop, s.stride));
         for cand in cands {
             let op = ConvOp {
                 x: &x,

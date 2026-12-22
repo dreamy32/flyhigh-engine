@@ -602,7 +602,9 @@ a regression guard of its own, beside the pixel parity.
 Convs are 3x3 implicit GEMMs, f16 in and out, f32 accumulation, bias + PReLU (+ residual) fused. Candidates:
 
 - tensor-core kernels (WGSL cooperative matrix, native Vulkan on NVIDIA): `direct` (input pre-shifted by `xshift3`,
-  no gather) and `tc` (gathering);
+  no gather), `tc` (gathering) and, at stride 1, `staged` (each 16x4 output patch copies its input patch with its
+  border into workgroup memory, 16 channels at a time, by matrix loads and stores where the alignment allows, and the
+  9 taps are multiplied from there; no pre-shift pass, any width);
 - portable FMA kernels, everywhere including the browser: `tiled` (4x4 register block, several tile shapes),
   `tiled8` (8x4), `tiled88` (8x8) and, without tensor cores, `tiled8p` (`tiled8` with the next K step loaded ahead),
   each optionally split along K (`splitk_reduce`) when a layer has too few output tiles to fill the GPU; and, at
