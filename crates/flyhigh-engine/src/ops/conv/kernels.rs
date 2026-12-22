@@ -285,7 +285,15 @@ impl Gpu {
         let (za, zb) = (zero.0.div_ceil(16), zero.1 / 16);
         let zskip = if zb > za { za | zb << 16 } else { 0 };
         let v = self.alloc((36 * c.cinp * tiles_p) as usize);
-        let m = self.alloc_f32((36 * cout * tiles_p) as usize);
+        // M in f16 on the f16 path: half the bytes of the GEMM's output and of the output transform's input. The GEMM
+        // still sums in f32 and rounds each sum once, clamped to f16's range. FH_WINO_M32=1 keeps f32 (speed
+        // comparison)
+        let m16 = !self.f32_mode && std::env::var_os("FH_WINO_M32").is_none();
+        let m = if m16 {
+            self.alloc((36 * cout * tiles_p) as usize)
+        } else {
+            self.alloc_f32((36 * cout * tiles_p) as usize)
+        };
         self.note_scratch(&v);
         self.note_scratch(&m);
         let out = self.alloc((cout * h * w) as usize);
@@ -297,7 +305,12 @@ impl Gpu {
         let pg: [u32; 8] = [c.cinp, cout, c.np, tiles_p, zskip, 0, 0, 0];
         let pout: [u32; 8] = [cout, h, w, tw, tiles, tiles_p, res.is_some() as u32, 0];
         let s1 = self.compute_step("wino4_in", &[&c.x.buf], bytemuck::bytes_of(&pin), &v, (tiles_p / 64, c.cinp, 1));
-        let gemm = if tm64 { "wino_gemm64" } else { "wino_gemm" };
+        let gemm = match (tm64, m16) {
+            (true, true) => "wino_gemm64_m16",
+            (false, true) => "wino_gemm_m16",
+            (true, false) => "wino_gemm64",
+            (false, false) => "wino_gemm",
+        };
         let s2 = self.compute_step(
             gemm,
             &[&v, c.weights],
@@ -306,7 +319,7 @@ impl Gpu {
             (cout.div_ceil(64), tiles_p / tm, 36),
         );
         let s3 = self.compute_step_ex(
-            "wino4_out",
+            if m16 { "wino4_out_m16" } else { "wino4_out" },
             &[&m, c.bias, c.slope],
             bytemuck::bytes_of(&pout),
             &out,

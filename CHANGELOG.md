@@ -20,6 +20,13 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
   by 4 to 5% on a Radeon 890M under Vulkan at 1920x1056 and 1408x800 (856x480 and D3D12 there stay within the noise).
   The output is bit-identical on both, under Vulkan and D3D12, and on an RTX 4090 under Vulkan. `make_pipe` keeps the
   guard for a source of the caller's, and the browser compiles the WGSL itself.
+- The Winograd 3x3 convolutions keep the GEMM's output in f16 on the f16 path (it was f32), as they keep their
+  transformed input tiles since 0.26.0: half the bytes the GEMM writes and the output transform reads back. The GEMM
+  still sums in f32 and rounds each sum once, clamped to f16's range (`wino_gemm_m16`, `wino_gemm64_m16`), and the
+  output transform still runs in f32 (`wino4_out_m16`); the f32 path is unchanged. On a Radeon 890M (integrated,
+  RDNA 3.5, portable f16) with FlyHighFG2 the GPU time for 30 -> 120 fps drops by 5 to 9% under Vulkan at 1920x1056,
+  1408x800 and 856x480, and by 5 to 8% under D3D12 at the two larger sizes. On six 60 fps clips the mean PSNR of the
+  generated middle frames moves by at most 0.005 dB. `FH_WINO_M32=1` keeps f32 for a comparison.
 
 ## [0.26.0] - 2026-12-21
 

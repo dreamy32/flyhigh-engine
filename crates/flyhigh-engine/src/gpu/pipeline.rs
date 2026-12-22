@@ -175,6 +175,8 @@ const FILLS_ITS_WORKGROUP_MEMORY: &[&str] = &[
     "tconvp32s2",
     "wino_gemm",
     "wino_gemm64",
+    "wino_gemm_m16",
+    "wino_gemm64_m16",
 ];
 
 /// Compile one compute pipeline from WGSL; `f32` = the device runs the f32 path, so the f16 source is rewritten first.
@@ -279,8 +281,11 @@ const KERNELS: &[&str] = &[
     "wino4_in",
     "static_mask_bits",
     "wino4_out",
+    "wino4_out_m16",
     "wino_gemm",
     "wino_gemm64",
+    "wino_gemm_m16",
+    "wino_gemm64_m16",
     "fdirect64",
     "skreduce",
     "tconv32",
@@ -349,7 +354,22 @@ pub(crate) fn kernel_source(name: &str) -> Option<(String, &'static str)> {
         Some((src.to_string(), ep))
     }
     const TILED: &str = shader!("conv_tiled.wgsl");
+    // a host-derived variant: every anchor must be in the source, so a shader edit cannot silently drop one
+    fn variant(src: &str, edits: &[(&str, &str)]) -> Option<(String, &'static str)> {
+        let mut s = src.to_string();
+        for (from, to) in edits {
+            assert!(s.contains(from), "kernel variant: {from:?} not found");
+            s = s.replace(from, to);
+        }
+        Some((s, "main"))
+    }
     const WINO_GEMM: &str = shader!("wino_gemm.wgsl");
+    const WINO_GEMM_64: (&str, &str) =
+        ("const TX: u32 = 16u; const TY: u32 = 16u;", "const TX: u32 = 8u; const TY: u32 = 16u;");
+    const WINO_GEMM_M16: [(&str, &str); 2] = [
+        ("M: array<vec4<f32>>;", "M: array<vec4<f16>>;"),
+        ("M[i] = v;", "M[i] = vec4<f16>(clamp(v, vec4<f32>(-65504.0), vec4<f32>(65504.0)));"),
+    ];
     match name {
         "conv" => plain(shader!("conv.wgsl"), "main"),
         "interp" => plain(shader!("interp.wgsl"), "main"),
@@ -437,12 +457,14 @@ pub(crate) fn kernel_source(name: &str) -> Option<(String, &'static str)> {
         "static_mask_bits" => plain(shader!("static_mask_bits.wgsl"), "main"),
         "gmatch" => plain(shader!("gmatch.wgsl"), "main"),
         "wino4_out" => plain(shader!("wino4_out.wgsl"), "main"),
+        // M stored in f16 (the f16 path): the output transform widens each value as it reads it
+        "wino4_out_m16" => variant(shader!("wino4_out.wgsl"), &[("M: array<f32>;", "M: array<f16>;")]),
         "wino_gemm" => plain(WINO_GEMM, "main"),
-        "wino_gemm64" => {
-            let anchor = "const TX: u32 = 16u; const TY: u32 = 16u;";
-            assert!(WINO_GEMM.contains(anchor), "wino_gemm TX/TY line not found");
-            Some((WINO_GEMM.replace(anchor, "const TX: u32 = 8u; const TY: u32 = 16u;"), "main"))
-        }
+        "wino_gemm64" => variant(WINO_GEMM, &[WINO_GEMM_64]),
+        // M stored in f16: the GEMM rounds its f32 sums once, clamped to f16's range (a sum past it would store an
+        // infinity)
+        "wino_gemm_m16" => variant(WINO_GEMM, &WINO_GEMM_M16),
+        "wino_gemm64_m16" => variant(WINO_GEMM, &[WINO_GEMM_64, WINO_GEMM_M16[0], WINO_GEMM_M16[1]]),
         "warp_cells" => plain(shader!("warp_cells.wgsl"), "main"),
         "warp_shift" => plain(shader!("warp_shift.wgsl"), "main"),
         "warp_refine" => plain(shader!("warp_refine.wgsl"), "main"),

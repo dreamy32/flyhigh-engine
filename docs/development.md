@@ -78,6 +78,7 @@ the others in any host: `FH_COOP_ANY`, the rows from `FH_STILL` down, and the va
 | `FH_NO_ARENA=1` | no buffer reuse inside a plan (memory comparison) |
 | `FH_NO_POOL=1` | a session's plan-only tensors keep their own buffers instead of sharing a few (memory comparison) |
 | `FH_NO_FUSE=1` | the fine block's input built step by step instead of by the two fused kernels (speed comparison; the same frames) |
+| `FH_WINO_M32=1` | the Winograd convs keep the GEMM's output in f32 on the f16 path instead of f16 (speed comparison; the frames differ by that buffer's rounding) |
 | `FH_TEX_DOWN_TWO=1`, `FH_TEX_DOWN_2D=1` | the fast render's sources downscaled in two antialiased steps instead of the one quarter filter; by the 2D kernel instead of the separable one (comparisons) |
 | `FH_ARENA_TRACE=1` | every arena decision while a plan is built (allocation, reuse, release and why not) on stderr |
 | `FH_PIPE_TIMES=1` | every kernel's compile time on stderr (native) |
