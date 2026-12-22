@@ -42,7 +42,11 @@ fn a_at(row: u32, ky: u32, kx: u32, dp: u32, fixed: bool) -> u32 {
 // patch row py element by element (zeros outside the frame): lane -> (pixel, 8-channel half)
 fn row_el(py: u32, inframe: bool, li: u32, ox0: u32, oy0: u32, ci0: u32, plane: u32, d: u32) {
     let y = i32(oy0 + py) - 1;
-    for (var it: u32 = li; it < 36u; it = it + WG) {
+    // 36 elements on 32 lanes: two trips in every lane, the second one empty in lanes 4 to 31, so that the lanes do
+    // not leave the loop at different times ahead of the matrix ops that follow with no barrier
+    for (var j: u32 = 0u; j < 2u; j = j + 1u) {
+        let it = li + j * WG;
+        if (it >= 36u) { continue; }
         let hf = it / 18u; let px = it - hf * 18u;
         let x = i32(ox0 + px) - 1;
         let inb = inframe && x >= 0 && x < i32(p.w);
