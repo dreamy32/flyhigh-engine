@@ -101,7 +101,7 @@ jobs:
     name: GPU tests (Linux, lavapipe)
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
