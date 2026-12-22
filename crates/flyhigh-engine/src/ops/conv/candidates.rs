@@ -15,9 +15,10 @@ pub const CAND_DIRECT2: u8 = 10; // direct with the K loop split between two sub
 pub const CAND_WINO: u8 = 11; // Winograd F(4x4,3x3), stride 1: transforms + batched FMA GEMM, 128-tile blocks
 pub const CAND_WINO64: u8 = 12; // the same with 64-tile GEMM blocks (more workgroups for small frames)
 pub const CAND_PATCH: u8 = 13; // tiled over 16x4 / 16x8 output patches: the input patch staged once, tiled's sum order
-pub const CAND_NAMES: [&str; 14] = [
+pub const CAND_STAGED: u8 = 14; // tensor-core direct, the input patch staged in workgroup memory (no xshift), stride 1
+pub const CAND_NAMES: [&str; 15] = [
     "direct", "tc", "tiled", "tiled8", "direct64", "tiled16", "tiledn8", "tiled88", "tiledm32", "tiled8p", "direct2",
-    "wino", "wino64", "patch",
+    "wino", "wino64", "patch", "staged",
 ];
 pub fn cand_name(c: u8) -> String {
     let ks = c >> 4;
@@ -40,6 +41,15 @@ pub fn wino_list(stride: u32) -> Vec<u8> {
 pub fn patch_list(stride: u32) -> Vec<u8> {
     if stride == 1 {
         vec![CAND_PATCH | 1 << 4]
+    } else {
+        vec![]
+    }
+}
+/// The staged tensor-core direct candidate for a conv: tensor cores, stride 1, any width and height; FH_NO_STAGED=1
+/// leaves it out.
+pub fn staged_list(coop: bool, stride: u32) -> Vec<u8> {
+    if coop && stride == 1 && std::env::var_os("FH_NO_STAGED").is_none() {
+        vec![CAND_STAGED]
     } else {
         vec![]
     }

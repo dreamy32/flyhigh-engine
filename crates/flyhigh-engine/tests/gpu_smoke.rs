@@ -1,6 +1,6 @@
 // on a device without shader-f16 the tests print why and pass, so a CI runner without a usable GPU stays green
 use flyhigh_engine::api::{default_internal, Engine, Generator, Mode, Options};
-use flyhigh_engine::{plan_dump, Blend, EngineOptions, NetOpts, SessionExt, TuneTable, CAND_DIRECT2};
+use flyhigh_engine::{plan_dump, Blend, EngineOptions, NetOpts, SessionExt, TuneTable, CAND_DIRECT2, CAND_STAGED};
 use std::path::PathBuf;
 
 const W: u32 = 256;
@@ -538,6 +538,115 @@ fn a_plan_runs_direct2_only_where_subgroups_are_32_lanes() {
     } else {
         assert_eq!(direct2, 0, "direct2 is not offered:\n{tuned}");
         assert_eq!(tuned, fixed, "the plan of the fixed routing");
+    }
+}
+
+// the staged tensor-core convs (`conv_staged_mx.wgsl`, `conv_staged_mw.wgsl`) against the reference conv: widths of a
+// multiple of 16 (mx) and others (mw), planes that are not a multiple of 8 px or hold fewer than 32 (mx, copied
+// element by element), heights the 4-row tile does not divide, partial 16-channel chunks, one and two 64-channel tiles,
+// and small frames one or two tiles wide (16x12, 32x24, 4x3, 8x6), where every patch touches the border and, in
+// mw, every matrix window runs into another row or channel
+#[test]
+#[ignore]
+fn staged_convs_match_the_reference_conv() {
+    use flyhigh_engine::{ConvArgs, OpOutput, Tensor};
+    let opts = EngineOptions { backend: Some(wgpu::Backends::VULKAN), ..EngineOptions::default() };
+    let Some(e) = engine_with("", &opts) else { return };
+    let gpu = &e.gpu;
+    if !gpu.coop {
+        eprintln!("skipped: {} has no tensor-core kernels", gpu.name);
+        return;
+    }
+    let noise = |n: u32, k: u32| -> Vec<f32> {
+        (0..n).map(|i| ((i.wrapping_mul(k) >> 7) % 1000) as f32 / 1000.0 - 0.5).collect()
+    };
+    let read = |(out, steps): OpOutput| {
+        gpu.replay(&steps);
+        gpu.wait();
+        gpu.readback(&out.buf, out.n())
+    };
+    for (cin, cout, h, w, kernel) in [
+        (64u32, 64u32, 33u32, 48u32, "staged_mx"),
+        (163, 70, 26, 64, "staged_mx"),
+        (12, 7, 24, 16, "staged_mx"),
+        (64, 64, 21, 37, "staged_mx"),
+        (17, 32, 4, 4, "staged_mx"),
+        (72, 72, 12, 16, "staged_mx"),
+        (279, 96, 12, 16, "staged_mx"),
+        (155, 48, 24, 32, "staged_mx"),
+        (32, 32, 3, 4, "staged_mx"),
+        (64, 64, 25, 40, "staged_mw"),
+        (163, 70, 26, 44, "staged_mw"),
+        (163, 64, 62, 108, "staged_mw"),
+        (12, 7, 24, 37, "staged_mw"),
+        (17, 32, 8, 4, "staged_mw"),
+        (64, 64, 6, 8, "staged_mw"),
+        (189, 96, 6, 8, "staged_mw"),
+    ] {
+        let x = Tensor { buf: gpu.buf(&noise(cin * h * w, 7919)), c: cin, h, w, c0: 0, scale: 1.0 };
+        let wf: Vec<f32> = noise(cout * cin * 9, 104729).iter().map(|v| v * 0.1).collect();
+        let (raw, bias, slope) = (gpu.buf(&wf), gpu.buf(&noise(cout, 31)), gpu.buf(&vec![0.2f32; cout as usize]));
+        let (bb, kp, np, cinp) = gpu.buildb_tap(&wf, cin, cout);
+        let args = ConvArgs { x: &x, weights: &bb, bias: &bias, slope: &slope, cin, cout, kp, np, cinp, stride: 1 };
+        let what = format!("{cin}->{cout} {w}x{h}");
+        let want = read(gpu.conv(&ConvArgs { weights: &raw, kp: 0, np: 0, cinp: 0, ..args }, 1));
+        let staged = gpu.conv_staged(&args, 0);
+        let dump = plan_dump(&staged.1);
+        assert!(dump.split_whitespace().any(|t| t == kernel), "{what} runs {kernel}:\n{dump}");
+        let got = read(staged);
+        assert_eq!(got.len(), want.len());
+        assert!(want.iter().any(|v| *v != 0.0));
+        // two f16 steps of the largest output: both kernels accumulate in f32, in another order
+        let tol = want.iter().fold(0f32, |m, v| m.max(v.abs())) / 512.0;
+        let bad = got.iter().zip(&want).filter(|(a, b)| a.is_nan() || (*a - *b).abs() > tol).count();
+        let max = got.iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        eprintln!("{what} {kernel}: max |d| {max:.2e}, tolerance {tol:.2e}");
+        assert_eq!(bad, 0, "{what} {kernel}: values off the reference conv");
+    }
+}
+
+// a tune table naming `staged` for every stride-1 conv puts it in the plan where there are tensor cores, and is not
+// used where there are none
+#[test]
+#[ignore]
+fn a_plan_runs_staged_only_on_tensor_cores() {
+    let vulkan = EngineOptions { backend: Some(wgpu::Backends::VULKAN), autotune: false, ..EngineOptions::default() };
+    let portable = EngineOptions { tensor_cores: false, ..vulkan.clone() };
+    for opts in [vulkan, portable] {
+        let Some(e) = engine_with("", &opts) else { return };
+        let (iw, ih) = default_internal(W, H);
+        let plan = |tune: Option<&TuneTable>| {
+            let mut s = SessionExt::new(&e.gpu, &e.blob, &e.ops, W, H, 1, iw, ih, tune, &NetOpts::new(&e.blob));
+            s.add_input(&e.gpu);
+            s.add_input(&e.gpu);
+            plan_dump(&s.pair_steps(&e.gpu, 0, 1))
+        };
+        let kernel = |l: &str| l.split_whitespace().nth(1).unwrap_or_default().to_string();
+        let fixed = plan(None);
+        let mut table = TuneTable::new();
+        let mut convs = 0;
+        for line in fixed.lines() {
+            let k = kernel(line);
+            if !(k.starts_with("fused") || k.starts_with("fdirect") || k.starts_with("tconv")) {
+                continue;
+            }
+            // (cin, cout, h, w, stride) of P
+            let words = line.rsplit(']').next().unwrap().split_whitespace();
+            let p: Vec<u32> = words.map(|w| u32::from_str_radix(w, 16).unwrap()).collect();
+            if p[5] == 1 {
+                table.insert((p[0], p[9], p[1], p[2], p[5]), CAND_STAGED);
+                convs += 1;
+            }
+        }
+        assert!(convs > 0, "the fixed plan has stride-1 convs:\n{fixed}");
+        let tuned = plan(Some(&table));
+        let staged = tuned.lines().filter(|l| kernel(l).starts_with("staged_")).count();
+        eprintln!("{}: tensor cores {}, {convs} convs, {staged} staged steps", e.gpu.name, e.gpu.coop);
+        if e.gpu.coop {
+            assert_eq!(staged, convs, "every stride-1 conv runs staged:\n{tuned}");
+        } else {
+            assert_eq!(tuned, fixed, "the plan of the fixed routing");
+        }
     }
 }
 
