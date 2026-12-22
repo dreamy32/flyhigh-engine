@@ -5,6 +5,15 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+### Changed
+
+- DX12: the kernels that fill their workgroup memory themselves no longer get wgpu's zero fill of it first
+  (`zero_initialize_workgroup_memory`). wgpu's HLSL writes those zeros from one invocation of each workgroup while the
+  others wait, which was about three quarters of `tex_down_sep`'s time at 1080p on a Radeon 890M. The 20 kernels are
+  listed in `gpu/pipeline.rs` (`tex_down_sep`, `gmatch`, `keep_static_change_pin`, `photo_stats`, the tiled, patch and
+  Winograd GEMM convs); the output is bit-identical. Vulkan zeroes natively and does not change; the browser always
+  zeroes.
+
 ## [0.26.0] - 2026-12-21
 
 ### Added
