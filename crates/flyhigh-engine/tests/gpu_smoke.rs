@@ -1165,3 +1165,72 @@ fn flyhighfg2_exact_render_runs_its_network_at_the_middle() {
         assert!(quarter(&[0.25]) == quarter(&[0.5, 0.25]), "contrail {contrail:?}");
     }
 }
+
+// FlyHighFG2's global match on tensor cores (`gmatch_tc`) against the portable kernel on the same f16 features: the
+// sizes of its coarse level at 856x480, 1408x800 and 1920x1056 and odd small ones, B a moved copy of A plus noise (a
+// clear peak, as on real frames) or unrelated noise (a flat softmax). An f16 product is exact in f32, so the two
+// differ by the order of their f32 sums only. Without tensor cores it prints why and passes
+#[test]
+#[ignore]
+fn the_tensor_core_global_match_agrees_with_the_portable_one() {
+    use flyhigh_engine::Tensor;
+    let opts = EngineOptions { backend: Some(wgpu::Backends::VULKAN), ..EngineOptions::default() };
+    let Some(e) = engine_with("", &opts) else { return };
+    let gpu = &e.gpu;
+    if !gpu.coop {
+        eprintln!("skipped: {} has no tensor-core kernels", gpu.name);
+        return;
+    }
+    let mut seed = 0x2545_f491u32;
+    let mut rnd = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+    };
+    let mut worst = (0f32, 0f32);
+    for (h, w, s, moved) in [
+        (30u32, 54u32, 10.0f32, true),
+        (30, 54, 30.0, true),
+        (30, 54, 1.0, false),
+        (25, 44, 10.0, true),
+        (33, 60, 10.0, true),
+        (7, 9, 10.0, true),
+        (3, 5, 10.0, false),
+    ] {
+        let (c, cells) = (64u32, (h * w) as usize);
+        let a: Vec<f32> = (0..c as usize * cells).map(|_| rnd()).collect();
+        let b: Vec<f32> = (0..c as usize * cells)
+            .map(|i| {
+                let (ch, n) = (i / cells, i % cells);
+                let (y, x) = ((n / w as usize + 2) % h as usize, (n % w as usize + 3) % w as usize);
+                if moved {
+                    a[ch * cells + y * w as usize + x] + 0.2 * rnd()
+                } else {
+                    rnd()
+                }
+            })
+            .collect();
+        let fa = Tensor { buf: gpu.buf(&a), c, h, w, c0: 0, scale: 1.0 };
+        let fb = Tensor { buf: gpu.buf(&b), c, h, w, c0: 0, scale: 1.0 };
+        let run = |tc: bool| {
+            let (t, steps) = if tc { gpu.gmatch_tc(&fa, &fb, s) } else { gpu.gmatch_portable(&fa, &fb, s) };
+            assert_eq!(steps.len(), if tc { 3 } else { 1 });
+            gpu.replay(&steps);
+            gpu.wait();
+            gpu.readback(&t.buf, t.n())
+        };
+        let (tc, pt) = (run(true), run(false));
+        let what = format!("{h}x{w} s={s} moved={moved}");
+        assert_eq!(tc.len(), 6 * cells);
+        assert!(tc.iter().chain(&pt).all(|v| v.is_finite()), "{what}: a value is not finite");
+        assert!(pt.iter().any(|v| *v != 0.0), "{what}: the portable match is all zeros");
+        // channels 0 to 3 are displacements in cells, 4 and 5 peak probabilities
+        let apart =
+            |r: std::ops::Range<usize>| tc[r.clone()].iter().zip(&pt[r]).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        let (dd, dp) = (apart(0..4 * cells), apart(4 * cells..6 * cells));
+        assert!(dd < 0.05 && dp < 0.01, "{what}: {dd} cells and {dp} of peak probability apart");
+        worst = (worst.0.max(dd), worst.1.max(dp));
+    }
+    eprintln!("{}: gmatch_tc within {:.4} cells and {:.5} of peak probability of gmatch", gpu.name, worst.0, worst.1);
+}

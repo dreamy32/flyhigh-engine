@@ -534,7 +534,8 @@ Frames enter in BGR order, padded to multiples of 32 by edge replication.
 
 **FlyHighFG2** (768 k parameters, model format 3) and its light version **FlyHighFG2s** (245 k, format 2) keep the
 first three stages. FlyHighFG2 adds a global match to the coarse flow's inputs (`gmatch`: every 1/16 cell of one frame against
-every cell of the other). The t-dependent half has no FiLM and no residual head: a head reads the hidden state, the
+every cell of the other; on tensor cores `gmatch_tc`, with the cosine numerators as 16x16 matrix products).
+The t-dependent half has no FiLM and no residual head: a head reads the hidden state, the
 motion, the visibility and a plane of phases, corrects the motion scaled linearly to t and the visibility, and upsamples
 both with convex weights of its own. FlyHighFG2's head works at the middle of the pair whatever the phase, and its
 motion is scaled to the phase after it (`phase`: `middle` in the graph). The visibility has a fourth class, the pixel unmoved in both sources, which the

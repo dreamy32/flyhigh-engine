@@ -5,6 +5,18 @@ follow semantic versioning as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## [Unreleased]
 
+### Added
+
+- `gmatch_tc`, FlyHighFG2's global match on tensor cores, in place of `gmatch` in the `tc-f16` class. A prepass pads
+  both feature maps to whole 16-cell tiles and takes each cell's norm (`gmatch_tc_feats`, `gmatch_tc_norms`); then the
+  cosine numerators of 16 cells against 16 cells are one 16x16 tile, summed over the 64 channels by four matrix
+  multiply-adds, and the softmax is `gmatch`'s. An f16 product is exact in f32, so the two differ by the order of
+  their f32 sums only; a GPU test holds `gmatch_tc` to `gmatch` within 0.05 cells of displacement and 0.01 of peak
+  probability. On a Radeon 890M with the tensor cores forced on (`FH_COOP_ANY=1`, Vulkan) the GPU time for
+  30 -> 120 fps drops by 5% at 1920x1056 and by 10% at 856x480 (1408x800 stays within the noise), and on six 60 fps
+  clips the mean PSNR of the generated middle frames moves by at most 0.003 dB. `FH_GMATCH_PORTABLE=1` keeps the
+  portable kernel in that class, for a comparison.
+
 ### Changed
 
 - DX12: the kernels that fill their workgroup memory themselves no longer get wgpu's zero fill of it first
